@@ -53,6 +53,17 @@ OUT3="$(/usr/bin/curl -fsS -p -x "http://127.0.0.1:${P_MIX1}" http://gemini.goog
 PAC1="$(/usr/bin/curl -fsS "http://127.0.0.1:${P_MIX1}/proxy.pac")"
 [[ "$PAC1" == *"FindProxyForURL"* ]]
 
+# Verify direct server connectivity check (connect test) + wrong-key rejection
+CT1="$($BIN_CLIENT connect test -s 127.0.0.1 -p "$P_SRV1" -m 2022-blake3-aes-128-gcm -k "$PSK_128")"
+[[ "$CT1" == *"TCP Connect"*"-> OK"* ]]
+[[ "$CT1" == *"SS-2022 TCP Handshake"*"-> OK"* ]]
+[[ "$CT1" == *"SS-2022 UDP Probe"*"-> OK"* ]]
+WRONG_PSK_128="$($BIN_CLIENT keygen 2022-blake3-aes-128-gcm)"
+if "$BIN_CLIENT" connect test -s 127.0.0.1 -p "$P_SRV1" -m 2022-blake3-aes-128-gcm -k "$WRONG_PSK_128" >/dev/null 2>&1; then
+    echo "Expected connect test to fail with wrong PSK" >&2
+    exit 1
+fi
+
 "$BIN_CLIENT" stop --state-dir "$TMP_DIR/state1" >/dev/null
 kill "$SRV_PID" >/dev/null 2>&1 || true
 wait "$SRV_PID" 2>/dev/null || true
@@ -103,6 +114,12 @@ udp.close()
 tcp.close()
 PY
 
+# Verify connect test over IPv6 + SIP023 EIH from config.json
+CT2="$($BIN_CLIENT connect test -c "$TMP_DIR/ipv6.json" --all)"
+[[ "$CT2" == *"SIP023 EIH"* ]]
+[[ "$CT2" == *"SS-2022 TCP Handshake"*"-> OK"* ]]
+[[ "$CT2" == *"SS-2022 UDP Probe"*"-> OK"* ]]
+
 # Verify live daemon IPC mode & status commands
 STATUS_OUT="$("$BIN_CLIENT" status --state-dir "$TMP_DIR/state2")"
 [[ "$STATUS_OUT" == *"RUNNING"* ]]
@@ -152,6 +169,10 @@ assert b"UDP-OK[antigravity.google:8443]:xchacha-udp-2022" in resp
 udp.close()
 tcp.close()
 PY
+
+CT3="$($BIN_CLIENT connect test -s ::1 -p "$P_SRV3" -m 2022-blake3-chacha20-poly1305 -k "$PSK_CHACHA")"
+[[ "$CT3" == *"SS-2022 TCP Handshake"*"-> OK"* ]]
+[[ "$CT3" == *"SS-2022 UDP Probe"*"-> OK"* ]]
 
 "$BIN_CLIENT" stop --state-dir "$TMP_DIR/state3" >/dev/null
 kill "$SRV_PID" >/dev/null 2>&1 || true

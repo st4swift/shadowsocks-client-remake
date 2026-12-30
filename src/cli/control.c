@@ -401,14 +401,20 @@ int ss_daemon_control_start(ss_daemon_t *d, char *err, size_t err_len) {
     sun.sun_family = AF_UNIX;
     snprintf(sun.sun_path, sizeof(sun.sun_path), "%s", d->ctrl_sock_path);
 
-    if (bind(fd, (struct sockaddr *)&sun, sizeof(sun)) < 0 || listen(fd, 16) < 0) {
-        if (err) snprintf(err, err_len, "bind/listen(%s) failed: %s", d->ctrl_sock_path, strerror(errno));
+    /* Restrict creation mode via umask(0077) before bind() to avoid any TOCTOU permission window */
+    mode_t old_umask = umask(0077);
+    int bind_rc = bind(fd, (struct sockaddr *)&sun, sizeof(sun));
+    int listen_rc = (bind_rc == 0) ? listen(fd, 16) : -1;
+    int saved_errno = errno;
+    umask(old_umask);
+    if (bind_rc < 0 || listen_rc < 0) {
+        if (err) snprintf(err, err_len, "bind/listen(%s) failed: %s", d->ctrl_sock_path, strerror(saved_errno));
         close(fd);
         return -1;
     }
-    /* Restrict control.sock to owner-only (0600); if started under sudo, chown to invoking user */
+    /* Ensure control.sock is owner-only (0600); if started under sudo, chown to invoking user */
     chmod(d->ctrl_sock_path, 0600);
-    if (getuid() == 0) {
+    if (geteuid() == 0) {
         const char *suid = getenv("SUDO_UID");
         const char *sgid = getenv("SUDO_GID");
         if (suid && suid[0] != '\0') {
@@ -425,10 +431,13 @@ int ss_daemon_control_start(ss_daemon_t *d, char *err, size_t err_len) {
     d->ctrl_fd = fd;
     ss_io_start(d->app.loop, &d->ctrl_io, fd, SS_EV_READ, ctrl_accept_cb, d);
 
+    old_umask = umask(0077);
     FILE *pf = fopen(d->pid_file_path, "w");
+    umask(old_umask);
     if (pf) {
         fprintf(pf, "%d\n", (int)getpid());
         fclose(pf);
+        (void)chmod(d->pid_file_path, 0600);
     }
     return 0;
 }

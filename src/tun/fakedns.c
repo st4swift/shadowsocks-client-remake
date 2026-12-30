@@ -15,6 +15,7 @@ typedef struct {
 
 typedef struct {
     bool in_use;
+    int16_t hash_next;
     uint32_t ip_nbo;
     uint64_t expires_ms;
     char domain[SS2022_MAX_DOMAIN_LEN + 1];
@@ -28,13 +29,22 @@ struct ss_fakedns {
     fakeip_slot_t slots[SS_FAKEIP_POOL_SIZE];
     uint32_t real_ip_cursor;
     real_ip_slot_t real_ips[SS_REAL_IP_CACHE_SIZE];
+    int16_t real_ip_buckets[SS_REAL_IP_CACHE_SIZE];
 };
+
+static inline uint32_t real_ip_hash(uint32_t ip_nbo) {
+    return ((ip_nbo * 2654435761U) >> 21) & (SS_REAL_IP_CACHE_SIZE - 1);
+}
 
 ss_fakedns_t *ss_fakedns_create(ss_router_t *router) {
     ss_fakedns_t *dns = (ss_fakedns_t *)calloc(1, sizeof(*dns));
     if (!dns) return NULL;
     dns->router = router;
     dns->cursor = 0;
+    for (size_t i = 0; i < SS_REAL_IP_CACHE_SIZE; i++) {
+        dns->real_ip_buckets[i] = -1;
+        dns->real_ips[i].hash_next = -1;
+    }
     return dns;
 }
 
@@ -182,6 +192,19 @@ static size_t skip_dns_name(const uint8_t *pkt, size_t pkt_len, size_t start) {
     return 0;
 }
 
+static void fakedns_unlink_real_ip(ss_fakedns_t *dns, int16_t slot_idx) {
+    uint32_t b = real_ip_hash(dns->real_ips[slot_idx].ip_nbo);
+    int16_t *pp = &dns->real_ip_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == slot_idx) {
+            *pp = dns->real_ips[slot_idx].hash_next;
+            dns->real_ips[slot_idx].hash_next = -1;
+            return;
+        }
+        pp = &dns->real_ips[*pp].hash_next;
+    }
+}
+
 static void fakedns_store_real_ip(ss_fakedns_t *dns, uint32_t ip_nbo, const char *domain, uint32_t ttl_sec) {
     if (!dns || !domain || domain[0] == '\0' || ip_nbo == 0) return;
     /* Clamp TTL between 60s and 3600s so short-TTL CDN records remain routable during active sessions */
@@ -190,26 +213,28 @@ static void fakedns_store_real_ip(ss_fakedns_t *dns, uint32_t ip_nbo, const char
     uint64_t now = ss_now_ms();
     uint64_t exp = now + (uint64_t)ttl_sec * 1000ULL;
 
-    real_ip_slot_t *free_slot = NULL;
-    for (size_t i = 0; i < SS_REAL_IP_CACHE_SIZE; i++) {
-        real_ip_slot_t *s = &dns->real_ips[i];
+    uint32_t b = real_ip_hash(ip_nbo);
+    for (int16_t idx = dns->real_ip_buckets[b]; idx >= 0; idx = dns->real_ips[idx].hash_next) {
+        real_ip_slot_t *s = &dns->real_ips[idx];
         if (s->in_use && s->ip_nbo == ip_nbo) {
             s->expires_ms = exp;
             snprintf(s->domain, sizeof(s->domain), "%s", domain);
             return;
         }
-        if ((!s->in_use || s->expires_ms <= now) && !free_slot) {
-            free_slot = s;
-        }
     }
-    if (!free_slot) {
-        free_slot = &dns->real_ips[dns->real_ip_cursor % SS_REAL_IP_CACHE_SIZE];
-        dns->real_ip_cursor = (dns->real_ip_cursor + 1) % SS_REAL_IP_CACHE_SIZE;
+
+    int16_t slot_idx = (int16_t)(dns->real_ip_cursor % SS_REAL_IP_CACHE_SIZE);
+    dns->real_ip_cursor = (dns->real_ip_cursor + 1) % SS_REAL_IP_CACHE_SIZE;
+    real_ip_slot_t *slot = &dns->real_ips[slot_idx];
+    if (slot->in_use) {
+        fakedns_unlink_real_ip(dns, slot_idx);
     }
-    free_slot->in_use = true;
-    free_slot->ip_nbo = ip_nbo;
-    free_slot->expires_ms = exp;
-    snprintf(free_slot->domain, sizeof(free_slot->domain), "%s", domain);
+    slot->in_use = true;
+    slot->ip_nbo = ip_nbo;
+    slot->expires_ms = exp;
+    snprintf(slot->domain, sizeof(slot->domain), "%s", domain);
+    slot->hash_next = dns->real_ip_buckets[b];
+    dns->real_ip_buckets[b] = slot_idx;
 }
 
 void ss_fakedns_record_dns_reply(ss_fakedns_t *dns, const uint8_t *resp, size_t resp_len) {
@@ -256,8 +281,9 @@ bool ss_fakedns_lookup_real_ip(struct in_addr real_ip, char *out_domain, size_t 
     if (!dns || !out_domain || out_cap == 0) return false;
     uint64_t now = ss_now_ms();
     uint32_t ip_nbo = real_ip.s_addr;
-    for (size_t i = 0; i < SS_REAL_IP_CACHE_SIZE; i++) {
-        real_ip_slot_t *s = &dns->real_ips[i];
+    uint32_t b = real_ip_hash(ip_nbo);
+    for (int16_t idx = dns->real_ip_buckets[b]; idx >= 0; idx = dns->real_ips[idx].hash_next) {
+        real_ip_slot_t *s = &dns->real_ips[idx];
         if (s->in_use && s->ip_nbo == ip_nbo && s->expires_ms > now) {
             snprintf(out_domain, out_cap, "%s", s->domain);
             return true;

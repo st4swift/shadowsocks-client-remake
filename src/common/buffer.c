@@ -29,12 +29,30 @@ void ss_buf_free(ss_buf_t *b) {
     }
 }
 
+#define SS_BUF_MAX_CAP          (16U * 1024U * 1024U)
+#define SS_BUF_SHRINK_THRESHOLD (64U * 1024U)
+#define SS_BUF_SHRINK_TARGET    (16U * 1024U)
+
+static void ss_buf_maybe_shrink(ss_buf_t *b) {
+    if (!b || !b->data || b->len != 0 || b->off != 0) {
+        return;
+    }
+    if (b->cap > SS_BUF_SHRINK_THRESHOLD) {
+        uint8_t *p = (uint8_t *)realloc(b->data, SS_BUF_SHRINK_TARGET);
+        if (p) {
+            b->data = p;
+            b->cap = SS_BUF_SHRINK_TARGET;
+        }
+    }
+}
+
 void ss_buf_reset(ss_buf_t *b) {
     if (!b) {
         return;
     }
     b->len = 0;
     b->off = 0;
+    ss_buf_maybe_shrink(b);
 }
 
 size_t ss_buf_readable(const ss_buf_t *b) {
@@ -69,13 +87,21 @@ int ss_buf_ensure(ss_buf_t *b, size_t extra) {
         return 0;
     }
     ss_buf_compact(b);
+    if (extra > SS_BUF_MAX_CAP || b->len > SS_BUF_MAX_CAP - extra) {
+        return -1;
+    }
     size_t needed = b->len + extra;
     size_t new_cap = b->cap ? b->cap : 4096;
     while (new_cap < needed) {
-        if (new_cap > (SIZE_MAX / 2)) {
-            return -1;
+        if (new_cap >= SS_BUF_MAX_CAP) {
+            new_cap = SS_BUF_MAX_CAP;
+            break;
         }
-        new_cap *= 2;
+        if (new_cap > (SS_BUF_MAX_CAP / 2)) {
+            new_cap = SS_BUF_MAX_CAP;
+        } else {
+            new_cap *= 2;
+        }
     }
     uint8_t *p = (uint8_t *)realloc(b->data, new_cap);
     if (!p) {
@@ -106,6 +132,7 @@ void ss_buf_consume(ss_buf_t *b, size_t n) {
     if (n >= rem) {
         b->off = 0;
         b->len = 0;
+        ss_buf_maybe_shrink(b);
     } else {
         b->off += n;
         if (b->off > 16384 && b->off >= (b->len / 2)) {

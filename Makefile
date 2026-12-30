@@ -1,13 +1,30 @@
 CC      := cc
+
+BREW_PREFIX      := $(shell brew --prefix 2>/dev/null || (test -d /opt/homebrew && echo /opt/homebrew || echo /usr/local))
+OPENSSL_PREFIX   ?= $(shell \
+    found=""; \
+    for p in "$$(brew --prefix openssl 2>/dev/null)" \
+             "$$(brew --prefix openssl@4 2>/dev/null)" \
+             "$$(brew --prefix openssl@3 2>/dev/null)" \
+             "$(BREW_PREFIX)/opt/openssl" \
+             "$(BREW_PREFIX)/opt/openssl@4" \
+             "$(BREW_PREFIX)/opt/openssl@3"; do \
+        if [ -n "$$p" ] && [ -f "$$p/include/openssl/evp.h" ]; then found="$$p"; break; fi; \
+    done; \
+    echo "$${found:-$(BREW_PREFIX)/opt/openssl}")
+LIBSODIUM_PREFIX ?= $(shell brew --prefix libsodium 2>/dev/null || echo $(BREW_PREFIX)/opt/libsodium)
+JSONC_PREFIX     ?= $(shell brew --prefix json-c 2>/dev/null || echo $(BREW_PREFIX)/opt/json-c)
+PREFIX           ?= $(HOME)/.local
+
 CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -MMD -MP \
            -Iinclude -Isrc -Ithird_party/blake3 \
-           -I/opt/homebrew/opt/openssl/include \
-           -I/opt/homebrew/opt/libsodium/include \
-           -I/opt/homebrew/opt/json-c/include
+           -I$(OPENSSL_PREFIX)/include \
+           -I$(LIBSODIUM_PREFIX)/include \
+           -I$(JSONC_PREFIX)/include
 
-STATIC_LIBS := /opt/homebrew/opt/openssl/lib/libcrypto.a \
-               /opt/homebrew/opt/libsodium/lib/libsodium.a \
-               /opt/homebrew/opt/json-c/lib/libjson-c.a
+STATIC_LIBS := $(OPENSSL_PREFIX)/lib/libcrypto.a \
+               $(LIBSODIUM_PREFIX)/lib/libsodium.a \
+               $(JSONC_PREFIX)/lib/libjson-c.a
 
 LDFLAGS := $(STATIC_LIBS) -lpthread -lm \
            -framework SystemConfiguration \
@@ -70,6 +87,7 @@ clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR)
 
 install: $(BIN_DIR)/ss2022
-	install -m 0755 $(BIN_DIR)/ss2022 /usr/local/bin/ss2022
+	install -d $(PREFIX)/bin
+	install -m 0755 $(BIN_DIR)/ss2022 $(PREFIX)/bin/ss2022
 
 -include $(DEPS)

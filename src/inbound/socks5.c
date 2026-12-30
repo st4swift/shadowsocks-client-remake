@@ -64,6 +64,7 @@ struct ss_client_conn {
     inbound_state_t state;
     bool closing;
     int in_callback;
+    uint64_t last_active_ms;
 
     ss_buf_t rx_buf;
     ss_buf_t tx_buf;
@@ -87,6 +88,8 @@ struct ss_client_conn {
     /* SOCKS5 UDP ASSOCIATE state */
     int udp_fd;
     ss_io_t udp_io;
+    struct sockaddr_storage udp_peer_ip;
+    bool has_udp_peer_ip;
     struct sockaddr_storage udp_client_addr;
     socklen_t udp_client_len;
     bool has_udp_client;
@@ -99,6 +102,7 @@ struct ss_inbound_server {
     ss_io_t ios[4];
     bool socks5_only[4];
     size_t listener_count;
+    ss_timer_t idle_timer;
     ss_client_conn_t *clients_head;
 };
 
@@ -448,6 +452,7 @@ static void on_upstream_tcp_data(ss_upstream_tcp_t *up, const uint8_t *data, siz
     (void)up;
     ss_client_conn_t *c = (ss_client_conn_t *)arg;
     if (!c || c->closing) return;
+    c->last_active_ms = ss_now_ms();
     c->in_callback++;
     if (ss_buf_append(&c->tx_buf, data, len) != 0) {
         client_conn_close(c);
@@ -507,6 +512,7 @@ static void on_socks5_upstream_udp_pkt(ss_upstream_udp_t *up,
     (void)up;
     ss_client_conn_t *c = (ss_client_conn_t *)arg;
     if (!c || c->closing || c->udp_fd < 0 || !c->has_udp_client) return;
+    c->last_active_ms = ss_now_ms();
 
     static _Thread_local uint8_t pkt[65536];
     pkt[0] = 0x00;
@@ -521,6 +527,20 @@ static void on_socks5_upstream_udp_pkt(ss_upstream_udp_t *up,
     }
     sendto(c->udp_fd, pkt, 3 + (size_t)alen + len, 0,
            (struct sockaddr *)&c->udp_client_addr, c->udp_client_len);
+}
+
+static bool sockaddr_same_ip(const struct sockaddr_storage *a, const struct sockaddr_storage *b) {
+    if (a->ss_family == AF_INET && b->ss_family == AF_INET) {
+        const struct sockaddr_in *sa = (const struct sockaddr_in *)a;
+        const struct sockaddr_in *sb = (const struct sockaddr_in *)b;
+        return sa->sin_addr.s_addr == sb->sin_addr.s_addr;
+    }
+    if (a->ss_family == AF_INET6 && b->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sa = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *sb = (const struct sockaddr_in6 *)b;
+        return memcmp(&sa->sin6_addr, &sb->sin6_addr, sizeof(sa->sin6_addr)) == 0;
+    }
+    return false;
 }
 
 static void on_socks5_local_udp_io(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
@@ -538,10 +558,15 @@ static void on_socks5_local_udp_io(ss_loop_t *loop, ss_io_t *w, uint32_t events)
             if (n < 0 && errno == EINTR) continue;
             break;
         }
+        /* RFC 1928 §7: drop UDP datagrams whose source IP does not match the TCP control peer */
+        if (c->has_udp_peer_ip && !sockaddr_same_ip(&from, &c->udp_peer_ip)) {
+            continue;
+        }
         if (n < 7 || buf[0] != 0x00 || buf[1] != 0x00 || buf[2] != 0x00) {
             /* Drop fragmented or malformed SOCKS5 UDP datagrams */
             continue;
         }
+        c->last_active_ms = ss_now_ms();
         c->udp_client_addr = from;
         c->udp_client_len = flen;
         c->has_udp_client = true;
@@ -557,6 +582,14 @@ static void on_socks5_local_udp_io(ss_loop_t *loop, ss_io_t *w, uint32_t events)
 }
 
 static int setup_socks5_udp_associate(ss_client_conn_t *c) {
+    struct sockaddr_storage peer_ss;
+    socklen_t plen = sizeof(peer_ss);
+    if (getpeername(c->fd, (struct sockaddr *)&peer_ss, &plen) == 0 &&
+        (peer_ss.ss_family == AF_INET || peer_ss.ss_family == AF_INET6)) {
+        c->udp_peer_ip = peer_ss;
+        c->has_udp_peer_ip = true;
+    }
+
     struct sockaddr_storage local_ss;
     socklen_t slen = sizeof(local_ss);
     if (getsockname(c->fd, (struct sockaddr *)&local_ss, &slen) < 0) {
@@ -905,6 +938,7 @@ static void client_conn_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     c->in_callback++;
 
     if (events & SS_EV_WRITE) {
+        c->last_active_ms = ss_now_ms();
         if (client_flush_tx(c) != 0) {
             client_conn_close(c);
             goto done;
@@ -920,6 +954,7 @@ static void client_conn_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
             }
             ssize_t n = recv(c->fd, buf, sizeof(buf), 0);
             if (n > 0) {
+                c->last_active_ms = ss_now_ms();
                 if (ss_buf_append(&c->rx_buf, buf, (size_t)n) != 0 ||
                     client_process_rx(c) != 0) {
                     client_conn_close(c);
@@ -978,11 +1013,43 @@ static void inbound_accept_client_srv(ss_inbound_server_t *srv, ss_app_ctx_t *ap
     }
     c->fd = client_fd;
     c->udp_fd = -1;
+    c->last_active_ms = ss_now_ms();
     c->state = socks5_only ? IN_STATE_SOCKS5_GREETING : IN_STATE_DETECT_PROTO;
-    ss_buf_init(&c->rx_buf, 4096);
-    ss_buf_init(&c->tx_buf, 4096);
-    ss_buf_init(&c->http_resp_hdr, 1024);
+    if (ss_buf_init(&c->rx_buf, 4096) != 0 ||
+        ss_buf_init(&c->tx_buf, 4096) != 0 ||
+        ss_buf_init(&c->http_resp_hdr, 1024) != 0) {
+        client_conn_close(c);
+        return;
+    }
     ss_io_start(app->loop, &c->io, client_fd, SS_EV_READ, client_conn_io_cb, c);
+}
+
+static void inbound_idle_timer_cb(ss_loop_t *loop, ss_timer_t *t) {
+    (void)loop;
+    ss_inbound_server_t *srv = (ss_inbound_server_t *)t->arg;
+    if (!srv) return;
+    uint64_t now = ss_now_ms();
+    uint64_t idle_timeout_ms = 300000ULL;
+    if (srv->app && srv->app->cfg && srv->app->cfg->timeout_sec > 0) {
+        idle_timeout_ms = (uint64_t)srv->app->cfg->timeout_sec * 1000ULL;
+        if (idle_timeout_ms < 30000ULL) idle_timeout_ms = 30000ULL;
+    }
+    const uint64_t handshake_timeout_ms = 30000ULL;
+
+    ss_client_conn_t *c = srv->clients_head;
+    while (c) {
+        ss_client_conn_t *next = c->next;
+        bool in_handshake = (!c->up_tcp && !c->up_udp && !c->http_plain_mode &&
+                             (c->state == IN_STATE_DETECT_PROTO ||
+                              c->state == IN_STATE_SOCKS5_GREETING ||
+                              c->state == IN_STATE_SOCKS5_REQUEST ||
+                              c->state == IN_STATE_HTTP_HEADER));
+        uint64_t limit = in_handshake ? handshake_timeout_ms : idle_timeout_ms;
+        if (now >= c->last_active_ms && (now - c->last_active_ms) >= limit) {
+            client_conn_close(c);
+        }
+        c = next;
+    }
 }
 
 void ss_inbound_accept_client(ss_app_ctx_t *app, int client_fd, bool socks5_only) {
@@ -1113,6 +1180,7 @@ ss_inbound_server_t *ss_inbound_start(ss_app_ctx_t *app, char *err, size_t err_l
         }
     }
 
+    ss_timer_start(app->loop, &srv->idle_timer, 10000, true, inbound_idle_timer_cb, srv);
     app->on_network_reset = (void (*)(void *))ss_inbound_reset_connections;
     app->on_network_reset_ctx = srv;
     return srv;
@@ -1132,6 +1200,7 @@ void ss_inbound_reset_connections(ss_inbound_server_t *srv) {
 
 void ss_inbound_stop(ss_inbound_server_t *srv) {
     if (!srv) return;
+    ss_timer_stop(srv->app->loop, &srv->idle_timer);
     if (srv->app && srv->app->on_network_reset_ctx == srv) {
         srv->app->on_network_reset = NULL;
         srv->app->on_network_reset_ctx = NULL;

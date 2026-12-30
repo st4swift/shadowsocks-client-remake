@@ -22,14 +22,17 @@ typedef struct {
     ss_rule_kind_t kind;
     ss_route_action_t action;
     char pattern[SS2022_MAX_DOMAIN_LEN + 1];
+    uint16_t pattern_len;
     struct in_addr v4_net;
-    uint32_t v4_mask; /* host byte order */
+    uint32_t v4_net_host; /* host byte order, pre-masked with v4_mask */
+    uint32_t v4_mask;     /* host byte order */
     struct in6_addr v6_net;
     uint8_t v6_prefix;
 } ss_compiled_rule_t;
 
 typedef struct {
     ss_route_mode_t mode;
+    bool proxy_loopback; /* Cached SS2022_PROXY_LOOPBACK=1 env flag */
     ss_addr_t remote_server_addr;
     bool has_resolved_server_v4;
     struct in_addr resolved_server_v4;

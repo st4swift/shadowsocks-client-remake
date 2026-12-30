@@ -8,6 +8,7 @@
 #include <limits.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <pwd.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stdio.h>
@@ -50,6 +51,39 @@ static int run_cmd_argv(char *const argv[]) {
     return (WIFEXITED(status) && WEXITSTATUS(status) == 0) ? 0 : -1;
 }
 
+static void lookup_service_router_for_if(SCDynamicStoreRef store,
+                                         CFStringRef pattern,
+                                         const char *ifname,
+                                         char *out_gw,
+                                         size_t gw_cap) {
+    if (!store || !ifname || !ifname[0] || !out_gw || gw_cap == 0) return;
+    CFArrayRef keys = SCDynamicStoreCopyKeyList(store, pattern);
+    if (!keys) return;
+    CFIndex n = CFArrayGetCount(keys);
+    for (CFIndex i = 0; i < n; i++) {
+        CFStringRef key = (CFStringRef)CFArrayGetValueAtIndex(keys, i);
+        CFDictionaryRef dict = SCDynamicStoreCopyValue(store, key);
+        if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) {
+            if (dict) CFRelease(dict);
+            continue;
+        }
+        char svc_if[IF_NAMESIZE] = {0};
+        CFStringRef if_cf = CFDictionaryGetValue(dict, CFSTR("InterfaceName"));
+        if (if_cf && CFGetTypeID(if_cf) == CFStringGetTypeID() &&
+            cfstr_to_cstr(if_cf, svc_if, sizeof(svc_if)) &&
+            strcmp(svc_if, ifname) == 0) {
+            CFStringRef rtr = CFDictionaryGetValue(dict, CFSTR("Router"));
+            if (rtr && CFGetTypeID(rtr) == CFStringGetTypeID()) {
+                cfstr_to_cstr(rtr, out_gw, gw_cap);
+                CFRelease(dict);
+                break;
+            }
+        }
+        CFRelease(dict);
+    }
+    CFRelease(keys);
+}
+
 int ss_macos_get_primary_egress(char *out_ifname,
                                 size_t ifname_cap,
                                 unsigned int *out_ifindex,
@@ -68,6 +102,10 @@ int ss_macos_get_primary_egress(char *out_ifname,
     }
 
     char ifname[IF_NAMESIZE] = {0};
+    char gw4_buf[64] = {0};
+    char gw6_buf[64] = {0};
+    bool primary_was_virtual = false;
+
     CFDictionaryRef v4 = SCDynamicStoreCopyValue(store, CFSTR("State:/Network/Global/IPv4"));
     if (v4 && CFGetTypeID(v4) == CFDictionaryGetTypeID()) {
         CFStringRef pif = CFDictionaryGetValue(v4, CFSTR("PrimaryInterface"));
@@ -75,8 +113,8 @@ int ss_macos_get_primary_egress(char *out_ifname,
             cfstr_to_cstr(pif, ifname, sizeof(ifname));
         }
         CFStringRef rtr = CFDictionaryGetValue(v4, CFSTR("Router"));
-        if (rtr && CFGetTypeID(rtr) == CFStringGetTypeID() && out_gw4 && gw4_cap > 0) {
-            cfstr_to_cstr(rtr, out_gw4, gw4_cap);
+        if (rtr && CFGetTypeID(rtr) == CFStringGetTypeID()) {
+            cfstr_to_cstr(rtr, gw4_buf, sizeof(gw4_buf));
         }
     }
     if (v4) CFRelease(v4);
@@ -90,17 +128,18 @@ int ss_macos_get_primary_egress(char *out_ifname,
             }
         }
         CFStringRef rtr6 = CFDictionaryGetValue(v6, CFSTR("Router"));
-        if (rtr6 && CFGetTypeID(rtr6) == CFStringGetTypeID() && out_gw6 && gw6_cap > 0) {
-            cfstr_to_cstr(rtr6, out_gw6, gw6_cap);
+        if (rtr6 && CFGetTypeID(rtr6) == CFStringGetTypeID()) {
+            cfstr_to_cstr(rtr6, gw6_buf, sizeof(gw6_buf));
         }
     }
     if (v6) CFRelease(v6);
-    CFRelease(store);
 
-    /* If PrimaryInterface currently points to a utun device, dynamically scan for an
-       active UP+RUNNING non-virtual physical interface (handles USB-C/Thunderbolt en5/en7) */
-    if (strncmp(ifname, "utun", 4) == 0 || ifname[0] == '\0') {
+    /* If PrimaryInterface currently points to a utun/ipsec device, dynamically scan for an
+       active UP+RUNNING physical interface (handles USB-C/Thunderbolt en5/en7 and PPPoE ppp0) */
+    if (strncmp(ifname, "utun", 4) == 0 || strncmp(ifname, "ipsec", 5) == 0 || ifname[0] == '\0') {
+        primary_was_virtual = true;
         char found_if[IF_NAMESIZE] = {0};
+        char fallback_ppp[IF_NAMESIZE] = {0};
         struct ifaddrs *ifap = NULL;
         if (getifaddrs(&ifap) == 0) {
             for (struct ifaddrs *ifa = ifap; ifa; ifa = ifa->ifa_next) {
@@ -108,14 +147,20 @@ int ss_macos_get_primary_egress(char *out_ifname,
                 if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING | IFF_LOOPBACK)) != (IFF_UP | IFF_RUNNING)) {
                     continue;
                 }
-                if (strncmp(ifa->ifa_name, "en", 2) != 0) continue;
+                bool is_en = (strncmp(ifa->ifa_name, "en", 2) == 0);
+                bool is_ppp = (strncmp(ifa->ifa_name, "ppp", 3) == 0);
+                if (!is_en && !is_ppp) continue;
                 if (ifa->ifa_addr->sa_family == AF_INET) {
                     uint32_t ip = ntohl(((struct sockaddr_in *)ifa->ifa_addr)->sin_addr.s_addr);
                     if ((ip >> 16) == 0xA9FEU) continue; /* skip link-local 169.254.x.x */
-                    snprintf(found_if, sizeof(found_if), "%s", ifa->ifa_name);
-                    break;
+                    if (is_en) {
+                        snprintf(found_if, sizeof(found_if), "%s", ifa->ifa_name);
+                        break;
+                    } else if (fallback_ppp[0] == '\0') {
+                        snprintf(fallback_ppp, sizeof(fallback_ppp), "%s", ifa->ifa_name);
+                    }
                 }
-                if (ifa->ifa_addr->sa_family == AF_INET6 && found_if[0] == '\0') {
+                if (ifa->ifa_addr->sa_family == AF_INET6 && is_en && found_if[0] == '\0') {
                     const struct in6_addr *a6 = &((struct sockaddr_in6 *)ifa->ifa_addr)->sin6_addr;
                     if (!IN6_IS_ADDR_LINKLOCAL(a6)) {
                         snprintf(found_if, sizeof(found_if), "%s", ifa->ifa_name);
@@ -124,12 +169,38 @@ int ss_macos_get_primary_egress(char *out_ifname,
             }
             freeifaddrs(ifap);
         }
-        snprintf(ifname, sizeof(ifname), "%s", found_if[0] ? found_if : "en0");
+        snprintf(ifname, sizeof(ifname), "%s",
+                 found_if[0] ? found_if : (fallback_ppp[0] ? fallback_ppp : "en0"));
+    }
+
+    /* When Global/IPv4 was overridden by utun or lacked a Router, recover the real router from per-service state */
+    if (primary_was_virtual || gw4_buf[0] == '\0' || strncmp(gw4_buf, "198.18.", 7) == 0) {
+        gw4_buf[0] = '\0';
+        lookup_service_router_for_if(store, CFSTR("State:/Network/Service/[^/]+/IPv4"), ifname, gw4_buf, sizeof(gw4_buf));
+    }
+    if (primary_was_virtual || gw6_buf[0] == '\0') {
+        gw6_buf[0] = '\0';
+        lookup_service_router_for_if(store, CFSTR("State:/Network/Service/[^/]+/IPv6"), ifname, gw6_buf, sizeof(gw6_buf));
+    }
+    CFRelease(store);
+
+    /* macOS /sbin/route requires %<ifname> zone scope on link-local IPv6 gateways (fe80::...) */
+    if (strncasecmp(gw6_buf, "fe80:", 5) == 0 && strchr(gw6_buf, '%') == NULL && ifname[0] != '\0') {
+        size_t glen = strlen(gw6_buf);
+        if (glen + 1 + strlen(ifname) < sizeof(gw6_buf)) {
+            snprintf(gw6_buf + glen, sizeof(gw6_buf) - glen, "%%%s", ifname);
+        }
     }
 
     unsigned int idx = if_nametoindex(ifname);
     if (out_ifname && ifname_cap > 0) {
         snprintf(out_ifname, ifname_cap, "%s", ifname);
+    }
+    if (out_gw4 && gw4_cap > 0) {
+        snprintf(out_gw4, gw4_cap, "%s", gw4_buf);
+    }
+    if (out_gw6 && gw6_cap > 0) {
+        snprintf(out_gw6, gw6_cap, "%s", gw6_buf);
     }
     if (out_ifindex) {
         *out_ifindex = idx;
@@ -153,25 +224,37 @@ static bool service_is_active_hardware(SCNetworkServiceRef svc, char *out_name, 
     if (!iface) {
         return false;
     }
-    /* Unwrap layered interfaces (e.g., PPPoE / VLAN) to find underlying BSD device */
+    /* Unwrap layered interfaces (e.g., PPPoE / VLAN / Bond) up to 4 levels to find underlying BSD device */
+    SCNetworkInterfaceRef base_iface = iface;
+    for (int depth = 0; depth < 4; depth++) {
+        SCNetworkInterfaceRef lower = SCNetworkInterfaceGetInterface(base_iface);
+        if (!lower) break;
+        base_iface = lower;
+    }
+
     char bsd_name[64] = {0};
-    CFStringRef bsd_cf = SCNetworkInterfaceGetBSDName(iface);
+    CFStringRef bsd_cf = SCNetworkInterfaceGetBSDName(base_iface);
+    if (!bsd_cf) {
+        bsd_cf = SCNetworkInterfaceGetBSDName(iface);
+    }
     if (bsd_cf) {
         cfstr_to_cstr(bsd_cf, bsd_name, sizeof(bsd_name));
     }
-    /* Skip VPN / utun / ipsec / bluetooth PAN virtual services */
-    if (strncmp(bsd_name, "utun", 4) == 0 || strncmp(bsd_name, "ipsec", 5) == 0) {
+    /* Skip VPN / utun / ipsec / virtual Apple wireless/bridge services */
+    if (strncmp(bsd_name, "utun", 4) == 0 || strncmp(bsd_name, "ipsec", 5) == 0 ||
+        strncmp(bsd_name, "bridge", 6) == 0 || strncmp(bsd_name, "awdl", 4) == 0 ||
+        strncmp(bsd_name, "llw", 3) == 0) {
         return false;
     }
-    /* Check if this interface actually has an assigned IPv4/IPv6 address or is Wi-Fi / Ethernet */
-    CFStringRef type_cf = SCNetworkInterfaceGetInterfaceType(iface);
+    CFStringRef type_cf = SCNetworkInterfaceGetInterfaceType(base_iface);
     if (type_cf) {
         if (CFEqual(type_cf, kSCNetworkInterfaceTypeIEEE80211) ||
-            CFEqual(type_cf, kSCNetworkInterfaceTypeEthernet)) {
+            CFEqual(type_cf, kSCNetworkInterfaceTypeEthernet) ||
+            CFEqual(type_cf, kSCNetworkInterfaceTypePPP)) {
             return true;
         }
     }
-    return bsd_name[0] == 'e' && bsd_name[1] == 'n';
+    return (strncmp(bsd_name, "en", 2) == 0) || (strncmp(bsd_name, "ppp", 3) == 0);
 }
 
 int ss_sysproxy_snapshot_if_needed(const ss_config_t *cfg) {
@@ -283,7 +366,23 @@ int ss_sysproxy_snapshot_if_needed(const ss_config_t *cfg) {
     }
 
     json_object_object_add(root, "services", svc_arr);
+    mode_t old_umask = umask(0077);
     int rc = json_object_to_file_ext(bpath, root, JSON_C_TO_STRING_PRETTY);
+    umask(old_umask);
+    if (rc == 0) {
+        (void)chmod(bpath, 0600);
+        if (geteuid() == 0) {
+            const char *suid = getenv("SUDO_UID");
+            const char *sgid = getenv("SUDO_GID");
+            if (suid && suid[0] != '\0') {
+                long uid = strtol(suid, NULL, 10);
+                long gid = (sgid && sgid[0] != '\0') ? strtol(sgid, NULL, 10) : -1;
+                if (uid > 0) {
+                    (void)chown(bpath, (uid_t)uid, (gid >= 0) ? (gid_t)gid : (gid_t)-1);
+                }
+            }
+        }
+    }
     json_object_put(root);
     CFRelease(services);
     CFRelease(prefs);
@@ -306,7 +405,7 @@ static uid_t detect_gui_uid(void) {
 }
 
 static void launchctl_set_var(const char *key, const char *val) {
-    if (getuid() == 0) {
+    if (geteuid() == 0) {
         uid_t gui_uid = detect_gui_uid();
         if (gui_uid > 0) {
             char uid_str[32];
@@ -373,6 +472,7 @@ int ss_sysproxy_enable(const ss_config_t *cfg, bool pac_mode) {
     snprintf(socks_str, sizeof(socks_str), "%u", sp);
     snprintf(pac_url, sizeof(pac_url), "http://127.0.0.1:%u/proxy.pac", cfg->mixed_port);
 
+    int succeeded = 0;
     int failures = 0;
     size_t n = json_object_array_length(svc_arr);
     for (size_t i = 0; i < n; i++) {
@@ -382,13 +482,14 @@ int ss_sysproxy_enable(const ss_config_t *cfg, bool pac_mode) {
         const char *svc = json_object_get_string(jsvc);
         if (!svc || !svc[0]) continue;
 
+        bool svc_ok = true;
         if (pac_mode) {
             char *a1[] = {"/usr/sbin/networksetup", "-setautoproxyurl", (char *)svc, pac_url, NULL};
             char *a2[] = {"/usr/sbin/networksetup", "-setautoproxystate", (char *)svc, "on", NULL};
             char *a3[] = {"/usr/sbin/networksetup", "-setwebproxystate", (char *)svc, "off", NULL};
             char *a4[] = {"/usr/sbin/networksetup", "-setsecurewebproxystate", (char *)svc, "off", NULL};
             char *a5[] = {"/usr/sbin/networksetup", "-setsocksfirewallproxystate", (char *)svc, "off", NULL};
-            if (run_cmd_argv(a1) != 0 || run_cmd_argv(a2) != 0) failures++;
+            if (run_cmd_argv(a1) != 0 || run_cmd_argv(a2) != 0) svc_ok = false;
             run_cmd_argv(a3);
             run_cmd_argv(a4);
             run_cmd_argv(a5);
@@ -406,18 +507,24 @@ int ss_sysproxy_enable(const ss_config_t *cfg, bool pac_mode) {
             if (run_cmd_argv(a1) != 0 || run_cmd_argv(a2) != 0 ||
                 run_cmd_argv(a3) != 0 || run_cmd_argv(a4) != 0 ||
                 run_cmd_argv(a5) != 0 || run_cmd_argv(a6) != 0) {
-                failures++;
+                svc_ok = false;
             }
             run_cmd_argv(a7);
             run_cmd_argv(a8);
         }
-        LOG_INFO("Enabled macOS %s proxy on network service '%s' (HTTP/HTTPS=127.0.0.1:%s, SOCKS5=127.0.0.1:%s)",
-                 pac_mode ? "PAC" : "System", svc, mixed_str, socks_str);
+        if (svc_ok) {
+            succeeded++;
+            LOG_INFO("Enabled macOS %s proxy on network service '%s' (HTTP/HTTPS=127.0.0.1:%s, SOCKS5=127.0.0.1:%s)",
+                     pac_mode ? "PAC" : "System", svc, mixed_str, socks_str);
+        } else {
+            failures++;
+            LOG_WARN("Failed to configure macOS %s proxy on network service '%s'", pac_mode ? "PAC" : "System", svc);
+        }
     }
 
     apply_launchctl_proxy_env(cfg->mixed_port, sp, true);
     json_object_put(root);
-    return (failures == 0) ? 0 : -1;
+    return (succeeded > 0 || (n == 0 && failures == 0)) ? 0 : -1;
 }
 
 int ss_sysproxy_set_tun_dns(const ss_config_t *cfg, const char *dns_ip) {
@@ -542,20 +649,26 @@ int ss_sysproxy_restore(const ss_config_t *cfg, bool restore_proxy, bool restore
             struct json_object *exc = NULL;
             if (json_object_object_get_ex(item, "exceptions", &exc) && exc && json_object_is_type(exc, json_type_array)) {
                 size_t en = json_object_array_length(exc);
-                char *argv_exc[40];
-                size_t k = 0;
-                argv_exc[k++] = "/usr/sbin/networksetup";
-                argv_exc[k++] = "-setproxybypassdomains";
-                argv_exc[k++] = (char *)svc;
-                if (en == 0) {
-                    argv_exc[k++] = "Empty";
-                } else {
-                    for (size_t e = 0; e < en && k < 38; e++) {
-                        argv_exc[k++] = (char *)json_object_get_string(json_object_array_get_idx(exc, e));
+                if (en > 512) en = 512;
+                char **argv_exc = (char **)calloc(en + 6, sizeof(char *));
+                if (argv_exc) {
+                    size_t k = 0;
+                    argv_exc[k++] = "/usr/sbin/networksetup";
+                    argv_exc[k++] = "-setproxybypassdomains";
+                    argv_exc[k++] = (char *)svc;
+                    if (en == 0) {
+                        argv_exc[k++] = "Empty";
+                    } else {
+                        for (size_t e = 0; e < en; e++) {
+                            const char *s = json_object_get_string(json_object_array_get_idx(exc, e));
+                            if (s && s[0]) argv_exc[k++] = (char *)s;
+                        }
+                        if (k == 3) argv_exc[k++] = "Empty";
                     }
+                    argv_exc[k] = NULL;
+                    run_cmd_argv(argv_exc);
+                    free(argv_exc);
                 }
-                argv_exc[k] = NULL;
-                run_cmd_argv(argv_exc);
             }
         }
 
@@ -563,20 +676,26 @@ int ss_sysproxy_restore(const ss_config_t *cfg, bool restore_proxy, bool restore
             struct json_object *dns = NULL;
             if (json_object_object_get_ex(item, "dns_servers", &dns) && dns && json_object_is_type(dns, json_type_array)) {
                 size_t dn = json_object_array_length(dns);
-                char *argv_dns[24];
-                size_t k = 0;
-                argv_dns[k++] = "/usr/sbin/networksetup";
-                argv_dns[k++] = "-setdnsservers";
-                argv_dns[k++] = (char *)svc;
-                if (dn == 0) {
-                    argv_dns[k++] = "Empty";
-                } else {
-                    for (size_t d = 0; d < dn && k < 22; d++) {
-                        argv_dns[k++] = (char *)json_object_get_string(json_object_array_get_idx(dns, d));
+                if (dn > 128) dn = 128;
+                char **argv_dns = (char **)calloc(dn + 6, sizeof(char *));
+                if (argv_dns) {
+                    size_t k = 0;
+                    argv_dns[k++] = "/usr/sbin/networksetup";
+                    argv_dns[k++] = "-setdnsservers";
+                    argv_dns[k++] = (char *)svc;
+                    if (dn == 0) {
+                        argv_dns[k++] = "Empty";
+                    } else {
+                        for (size_t d = 0; d < dn; d++) {
+                            const char *s = json_object_get_string(json_object_array_get_idx(dns, d));
+                            if (s && s[0]) argv_dns[k++] = (char *)s;
+                        }
+                        if (k == 3) argv_dns[k++] = "Empty";
                     }
+                    argv_dns[k] = NULL;
+                    run_cmd_argv(argv_dns);
+                    free(argv_dns);
                 }
-                argv_dns[k] = NULL;
-                run_cmd_argv(argv_dns);
             }
         }
         LOG_INFO("Restored macOS network settings for service '%s'", svc);
@@ -650,12 +769,27 @@ static bool resolve_macos_app_bundle(const char *app_name_or_path, char *out_bun
     snprintf(cand, sizeof(cand), "/System/Applications/%s.app", base);
     if (try_resolve_bundle_dir(cand, out_bundle, out_cap)) return true;
 
-    const char *home = getenv("HOME");
-    if (home && home[0]) {
-        snprintf(cand, sizeof(cand), "%s/Applications/%s.app", home, base);
+    char home_buf[PATH_MAX] = {0};
+    if (geteuid() == 0) {
+        uid_t gui_uid = detect_gui_uid();
+        if (gui_uid > 0) {
+            struct passwd *pw = getpwuid(gui_uid);
+            if (pw && pw->pw_dir && pw->pw_dir[0]) {
+                snprintf(home_buf, sizeof(home_buf), "%s", pw->pw_dir);
+            }
+        }
+    }
+    if (home_buf[0] == '\0') {
+        const char *home = getenv("HOME");
+        if (home && home[0]) {
+            snprintf(home_buf, sizeof(home_buf), "%s", home);
+        }
+    }
+    if (home_buf[0]) {
+        snprintf(cand, sizeof(cand), "%s/Applications/%s.app", home_buf, base);
         if (try_resolve_bundle_dir(cand, out_bundle, out_cap)) return true;
 
-        snprintf(cand, sizeof(cand), "%s/Applications/Chrome Apps.localized/%s.app", home, base);
+        snprintf(cand, sizeof(cand), "%s/Applications/Chrome Apps.localized/%s.app", home_buf, base);
         if (try_resolve_bundle_dir(cand, out_bundle, out_cap)) return true;
     }
     return false;

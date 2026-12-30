@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 C11 编写的原生 macOS Shadowsocks 2022（**SIP022** + **SIP023**）客户端，编译为独立的 Apple Silicon（`arm64`）二进制文件，不依赖任何非系统 `.dylib` 动态库。
+纯 C11 编写的原生 macOS Shadowsocks 2022（**SIP022** + **SIP023**）客户端，编译为独立的 macOS 二进制文件（兼容 Apple Silicon `/opt/homebrew` 与 Intel `/usr/local`），不依赖任何非系统 `.dylib` 动态库。
 
 ## 核心特性
 
@@ -13,22 +13,30 @@
   - **SIP023 多用户可扩展身份头**（冒号分隔 `iPSK:uPSK`）
   - 完整 **TCP** 流转发与会话级 **UDP** 转发（`±30s` 时间戳校验 + 2048 包滑动窗口防重放）
 - **IPv4 / IPv6 双栈**
-  - 远程服务器支持 IPv4 字面量、IPv6 字面量（`2001:db8::1` 或 `[2001:db8::1]:8388`）和双栈域名（非阻塞异步 DNS + 60 秒内存缓存 + Happy-Eyeballs 回退）。
+  - 远程服务器支持 IPv4 字面量、IPv6 字面量（`2001:db8::1` 或 `[2001:db8::1]:8388`）和双栈域名（非阻塞异步 DNS 工作线程池 + 60 秒内存缓存 + Happy-Eyeballs 回退）。
   - 本地同时监听 `127.0.0.1` 与 `[::1]`：
-    - **混合端口（默认 `7890`）**：自动识别 `SOCKS5`、`HTTP`（支持 HTTP/1.1 Keep-Alive 多主机复用）、`HTTPS CONNECT` 以及 `/proxy.pac`。
-    - **独立 SOCKS5 端口（默认 `1080`）**：支持 `SOCKS5 CONNECT` 与 `UDP ASSOCIATE`。
+    - **混合端口（默认 `7890`）**：自动识别 `SOCKS5`、`HTTP`（支持 HTTP/1.1 Keep-Alive 多主机复用及 RFC 9112 请求走私防护）、`HTTPS CONNECT` 以及 `/proxy.pac`。
+    - **独立 SOCKS5 端口（默认 `1080`）**：支持 `SOCKS5 CONNECT` 与 `UDP ASSOCIATE`（含对端 IP 校验）。
 - **macOS 双代理模式 + 休眠唤醒自愈**
   - **系统代理模式（`--system-proxy` / `--pac`，无需 `sudo`）**：自动配置活跃网络服务的 HTTP/HTTPS/SOCKS5 或 PAC，同步注入 `launchctl` GUI 环境变量，退出时自动还原。
-  - **透明 TUN + Fake-IP 模式（`--tun`，需 `sudo`）**：创建内核 `utunN` 虚拟网卡（`198.18.0.1/15`，MTU `1380`）与内嵌 Fake-IP DNS（`198.18.0.1:53`），在用户态完成 IPv4 TCP/UDP 转发与 `DIRECT` 域名真实 IP 反查；出站直连与直连 DNS 均通过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定物理网卡，避免 DNS 回环；内置 macOS 合盖休眠唤醒多阶段路由/DNS/连接自愈。
+  - **透明 TUN + Fake-IP 模式（`--tun`，需 `sudo`）**：创建内核 `utunN` 虚拟网卡（`198.18.0.1/15`，MTU `1380`）与内嵌 Fake-IP DNS（`198.18.0.1:53`），在用户态通过 O(1) 流表与 FakeDNS 哈希表完成 IPv4 TCP/UDP 转发与 `DIRECT` 域名真实 IP 反查；出站直连与直连 DNS 均通过 `IP_BOUND_IF` / `IPV6_BOUND_IF` 绑定物理网卡，避免 DNS 回环；内置 macOS 合盖休眠唤醒多阶段路由/DNS/连接自愈。
+- **安全、稳定性与性能加固**
+  - 单缓冲区 16 MiB 上限与峰值回缩、AEAD Nonce / UDP `packet_id` 耗尽熔断、`sodium_memzero` 密钥清零、配置/备份/控制 socket 严格 `0600` 权限、代理下行零拷贝直读及路由规则预编译。
 
-## 编译与测试
+## 编译、测试与安装
 
 ```bash
+# 编译（自动探测 Homebrew 前缀及 OpenSSL 4 / 3、libsodium、json-c）
 make clean && make all
+
+# 运行单元测试 + 3 组端到端回环测试（IPv4/IPv6、全部 3 种加密套件、SIP023、UDP）
 make test
+
+# 安装到 ~/.local/bin/ss2022（可通过 PREFIX=/custom/path 覆盖）
+make install
 ```
 
-编译产物位于 `./bin/ss2022`（以及单元测试 `./bin/test_crypto_protocol`）。
+编译产物位于 `./bin/ss2022`（以及单元测试 `./bin/test_crypto_protocol`）。`make install` 默认安装到 `~/.local/bin/ss2022`（请确保 `~/.local/bin` 已在 `PATH` 中）。
 
 ## 快速上手
 
@@ -53,7 +61,7 @@ cp configs/config.example.json config.json
 # 后台启动，开启系统代理并按 rules 规则分流
 ./bin/ss2022 start -c config.json --system-proxy --mode rule
 
-# 验证 Google / Gemini / Antigravity 连通性
+# 验证 Google / Gemini / Antigravity / YouTube / X 连通性
 ./bin/ss2022 test
 
 # 带代理环境变量启动或重启 Antigravity
@@ -72,9 +80,9 @@ cp configs/config.example.json config.json
 ./bin/ss2022 stop
 
 # 2. 启动 TUN + 系统代理 + 规则分流
-#    注：control.sock 自动 chown 给 SUDO_UID，指定 --state-dir "$HOME/.ss2022" 后
-#    日常执行 status / mode / node / stop 均无需再加 sudo
-sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-dir "$HOME/.ss2022"
+#    注：sudo 下会自动解析原用户（SUDO_USER）家目录的 ~/.ss2022 并将 control.sock
+#    自动 chown 给 SUDO_UID，日常执行 status / mode / node / stop 均无需再加 sudo
+sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 
 # 3. 查看状态与测试（无需 sudo）
 ./bin/ss2022 status
@@ -102,7 +110,7 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-
 - `--tun`：创建内核 `utunN` 虚拟网卡并将系统 DNS 设为 `198.18.0.1`，在 IP 层透明接管 TCP/UDP 与 DNS 流量。需要 `sudo` 权限。
 - **推荐组合**：`--system-proxy --mode rule --tun` 可同时覆盖浏览器（直走本地端口，延迟更低）与不遵循系统代理的原生应用/终端工具（自动走 `utun`）。
 
-### 完整命令行选项（适用于 `run` / `start` / `launch`）
+### 完整命令行选项（适用于 `run` / `start` / `launch` / `connect test`）
 
 | 参数 | 短参数 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -122,6 +130,7 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-
 | `--state-dir <dir>` | 无 | `~/.ss2022` | 状态目录（存放 `control.sock`、`ss2022.log` 与代理备份） |
 | `--restart` | `-r` | 关闭 | 仅 `launch` 使用：先精准关闭目标 `.app/Contents/` 下进程再重启 |
 | `--new` | 无 | 关闭 | 仅 `launch` 使用：以 `open -n` 打开新的应用实例 |
+| `--all` | 无 | 关闭 | 仅 `connect test` 使用：依次测试配置文件中全部远程节点 |
 | `--verbose` | `-v` | 关闭 | 开启 `DEBUG` 级详细日志 |
 | `--version` | `-V` | 关闭 | 显示当前版本号 |
 | `--help` | `-h` | 关闭 | 显示命令行帮助 |
@@ -212,7 +221,7 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 ./bin/ss2022 launch Antigravity --new
 ```
 
-### `import` / `keygen` / `test` / `service` — 工具与自启动管理
+### `import` / `keygen` / `test` / `connect test` / `service` — 工具与自启动管理
 
 ```bash
 # 导入 ss:// 节点并写入配置文件（默认 ./config.json）
@@ -223,9 +232,15 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 ./bin/ss2022 keygen 2022-blake3-aes-128-gcm
 ./bin/ss2022 keygen 2022-blake3-chacha20-poly1305
 
-# 连通性测试（默认检测 Google、Gemini、Antigravity；也可传入自定义 URL）
+# 代理连通性测试（默认检测 Google、Gemini、Antigravity、YouTube、X；也可传入自定义 URL）
 ./bin/ss2022 test
 ./bin/ss2022 test https://api.github.com
+
+# 直连测试远程 Shadowsocks 2022 服务器（无需启动守护进程，依次检测 DNS 解析、TCP 建连、SS-2022 TCP 握手与 UDP 探测）
+./bin/ss2022 connect test -c config.json
+./bin/ss2022 connect test --all -c config.json
+./bin/ss2022 connect test 1 -c config.json
+./bin/ss2022 connect test -u 'ss://2022-blake3-aes-256-gcm:<BASE64_PSK>@<SERVER>:8388#Node'
 
 # 安装 / 卸载 macOS 登录自启动 LaunchAgent（~/Library/LaunchAgents/com.carbon.ss2022.plist）
 ./bin/ss2022 service install -c config.json --system-proxy
@@ -286,13 +301,14 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 - `DOMAIN-SUFFIX,<域名后缀>,<动作>`：后缀匹配域名及其所有子域名（如 `DOMAIN-SUFFIX,qq.com,DIRECT`）。
 - `DOMAIN-KEYWORD,<关键词>,<动作>`：域名包含关键词即匹配（如 `DOMAIN-KEYWORD,google,PROXY`）。
 - `IP-CIDR,<网段>,<动作>`：匹配 IPv4 CIDR 网段（如 `IP-CIDR,192.168.0.0/16,DIRECT`）。
+- `IP-CIDR6,<IPv6网段>,<动作>`：匹配 IPv6 CIDR 网段（如 `IP-CIDR6,fc00::/7,DIRECT`）。
 - `FINAL,<动作>`：兜底规则，未命中上述任何规则时生效（通常为 `FINAL,PROXY`）。
 
 > 命令行参数（如 `--mode rule`、`--system-proxy`、`--tun`、`-l`、`-S`）优先级高于配置文件中的同名字段。
 
 ## 日志与故障排查
 
-- **查看后台日志**：`tail -f ~/.ss2022/ss2022.log`（如使用 `sudo` 未指定 `--state-dir`，状态目录可能在 `/var/root/.ss2022`；推荐启动时加上 `--state-dir "$HOME/.ss2022"`，或在普通用户环境先确保 `$HOME` 正确传递）。
+- **查看后台日志**：`tail -f ~/.ss2022/ss2022.log`（在 `sudo` 下也会自动解析原用户 `SUDO_USER` 的 `~/.ss2022` 目录与 `control.sock`，如需自定义仍可通过 `--state-dir` 指定）。
 - **休眠唤醒后断网**：TUN 模式已内置合盖休眠检测与多阶段路由/DNS/连接自动修复，通常开盖后数秒内自动恢复；若网络环境刚切换，可通过 `./bin/ss2022 status` 或查看日志确认 `Repairing TUN network state` 是否完成。
 - **异常退出后系统代理未恢复**：执行 `./bin/ss2022 stop` 或 `./bin/ss2022 proxy off` 即可根据 `~/.ss2022/macos_proxy_backup.json` 自动还原系统代理与 DNS。
 

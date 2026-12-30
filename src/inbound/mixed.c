@@ -1,6 +1,7 @@
 #include "inbound/inbound.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -185,6 +186,8 @@ int ss_inbound_handle_http_header(ss_app_ctx_t *app,
     memset(&rinfo, 0, sizeof(rinfo));
     rinfo.is_head = (strcasecmp(method, "HEAD") == 0);
     rinfo.client_wants_close = (strcasecmp(version, "HTTP/1.0") == 0);
+    bool has_cl = false;
+    bool has_te = false;
 
     /* Rebuild origin-form HTTP request stripping Proxy-* headers and parsing framing headers */
     char req_line[2300];
@@ -228,19 +231,36 @@ int ss_inbound_handle_http_header(ss_app_ctx_t *app,
             }
         } else if (strncasecmp(scan, "Content-Length:", 15) == 0) {
             const char *v = scan + 15;
-            while (v < next && (*v == ' ' || *v == '\t')) v++;
-            char *endp = NULL;
-            long long cl = strtoll(v, &endp, 10);
-            if (endp == v || cl < 0) {
+            const char *vend = next;
+            while (v < vend && (*v == ' ' || *v == '\t')) v++;
+            while (vend > v && (vend[-1] == ' ' || vend[-1] == '\t')) vend--;
+            bool valid_cl = (v < vend);
+            uint64_t cl = 0;
+            for (const char *p = v; p < vend; p++) {
+                if (*p < '0' || *p > '9') {
+                    valid_cl = false;
+                    break;
+                }
+                uint64_t d = (uint64_t)(*p - '0');
+                if (cl > ((uint64_t)INT64_MAX - d) / 10ULL) {
+                    valid_cl = false;
+                    break;
+                }
+                cl = cl * 10ULL + d;
+            }
+            if (!valid_cl || (has_cl && cl != (uint64_t)rinfo.req_content_length)) {
                 const char *bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+                ss_buf_reset(out_initial_payload);
                 ss_buf_append(tx_buf, bad, strlen(bad));
                 *out_close_after_tx = true;
                 ss_buf_consume(rx_buf, hdr_len);
                 free(hdr_copy);
                 return 1;
             }
+            has_cl = true;
             rinfo.req_content_length = (int64_t)cl;
         } else if (strncasecmp(scan, "Transfer-Encoding:", 18) == 0) {
+            has_te = true;
             if (header_val_contains_token_ci(scan + 18, l - 18, "chunked")) {
                 rinfo.req_chunked = true;
             }
@@ -248,6 +268,16 @@ int ss_inbound_handle_http_header(ss_app_ctx_t *app,
         ss_buf_append(out_initial_payload, scan, l);
         ss_buf_append(out_initial_payload, "\r\n", 2);
         scan = next + 2;
+    }
+    /* RFC 9112 §6.3: reject requests containing both Transfer-Encoding and Content-Length (smuggling defense) */
+    if (has_te && has_cl) {
+        const char *bad = "HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n";
+        ss_buf_reset(out_initial_payload);
+        ss_buf_append(tx_buf, bad, strlen(bad));
+        *out_close_after_tx = true;
+        ss_buf_consume(rx_buf, hdr_len);
+        free(hdr_copy);
+        return 1;
     }
     ss_buf_append(out_initial_payload, "\r\n", 2);
 

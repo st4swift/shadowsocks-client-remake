@@ -17,12 +17,16 @@
 
 extern char **environ;
 
-#define TUN_MTU             1380
-#define TUN_TCP_MSS         1340
-#define TUN_TCP_OUR_WSCALE  4 /* 16x receive window scaling (up to 1 MiB) */
-#define TUN_MAX_TCP_CONNS   512
-#define TUN_MAX_UDP_FLOWS   512
-#define TUN_DNS_PENDING_MAX 128
+#define TUN_MTU                  1380
+#define TUN_TCP_MSS              1340
+#define TUN_TCP_OUR_WSCALE       4 /* 16x receive window scaling (up to 1 MiB) */
+#define TUN_TCP_TX_HIGH_WATERMARK (512 * 1024)
+#define TUN_TCP_TX_LOW_WATERMARK  (256 * 1024)
+#define TUN_MAX_TCP_CONNS        512
+#define TUN_MAX_UDP_FLOWS        512
+#define TUN_HASH_BUCKETS         1024
+#define TUN_HASH_MASK            (TUN_HASH_BUCKETS - 1)
+#define TUN_DNS_PENDING_MAX      128
 
 #define TCP_FIN 0x01
 #define TCP_SYN 0x02
@@ -37,6 +41,7 @@ struct tun_tcp_conn {
     ss_utun_t *tun;
     bool in_use;
     bool closing;
+    int16_t hash_next;
 
     uint32_t client_ip;   /* network byte order */
     uint16_t client_port; /* host byte order */
@@ -72,6 +77,7 @@ struct tun_tcp_conn {
 struct tun_udp_flow {
     ss_utun_t *tun;
     bool in_use;
+    int16_t hash_next;
     uint32_t client_ip;     /* NBO */
     uint16_t client_port;   /* HBO */
     uint32_t orig_dst_ip;   /* NBO (Fake-IP or real IP) */
@@ -135,26 +141,49 @@ struct ss_utun {
 
     tun_tcp_conn_t tcp_conns[TUN_MAX_TCP_CONNS];
     tun_udp_flow_t udp_flows[TUN_MAX_UDP_FLOWS];
+    int16_t tcp_buckets[TUN_HASH_BUCKETS];
+    int16_t udp_buckets[TUN_HASH_BUCKETS];
+    size_t active_tcp_count;
+    size_t active_udp_count;
 };
 
 static inline bool seq_le(uint32_t a, uint32_t b) { return (int32_t)(a - b) <= 0; }
 static inline bool seq_gt(uint32_t a, uint32_t b) { return (int32_t)(a - b) > 0; }
 
+static inline uint32_t tun_tuple_hash(uint32_t src_ip, uint16_t src_port,
+                                      uint32_t dst_ip, uint16_t dst_port) {
+    uint32_t h = src_ip ^ (dst_ip * 2654435761U);
+    h ^= ((uint32_t)src_port << 16) | dst_port;
+    h ^= h >> 16;
+    h *= 0x85ebca6bU;
+    h ^= h >> 13;
+    return h & TUN_HASH_MASK;
+}
+
 static uint32_t csum_accumulate(uint32_t sum, const void *data, size_t len) {
     const uint8_t *p = (const uint8_t *)data;
+    uint64_t acc = sum;
     size_t i = 0;
-    for (; i + 1 < len; i += 2) {
+    for (; i + 3 < len; i += 4) {
+        uint32_t w;
+        memcpy(&w, p + i, 4);
+        acc += (w & 0xFFFFU) + (w >> 16);
+    }
+    if (i + 1 < len) {
         uint16_t w;
         memcpy(&w, p + i, 2);
-        sum += w;
+        acc += w;
+        i += 2;
     }
     if (i < len) {
         uint8_t tail[2] = { p[i], 0 };
         uint16_t w;
         memcpy(&w, tail, 2);
-        sum += w;
+        acc += w;
     }
-    return sum;
+    acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    acc = (acc & 0xFFFFFFFFULL) + (acc >> 32);
+    return (uint32_t)acc;
 }
 
 static uint16_t csum_finish(uint32_t sum) {
@@ -365,9 +394,34 @@ static void parse_tcp_syn_options(const uint8_t *tcp, size_t doff, bool *out_ws_
     }
 }
 
+static void tun_tcp_hash_insert(ss_utun_t *tun, tun_tcp_conn_t *c) {
+    int16_t idx = (int16_t)(c - tun->tcp_conns);
+    uint32_t b = tun_tuple_hash(c->client_ip, c->client_port, c->dst_ip, c->dst_port);
+    c->hash_next = tun->tcp_buckets[b];
+    tun->tcp_buckets[b] = idx;
+    tun->active_tcp_count++;
+}
+
+static void tun_tcp_hash_remove(ss_utun_t *tun, tun_tcp_conn_t *c) {
+    if (!tun) return;
+    int16_t idx = (int16_t)(c - tun->tcp_conns);
+    uint32_t b = tun_tuple_hash(c->client_ip, c->client_port, c->dst_ip, c->dst_port);
+    int16_t *pp = &tun->tcp_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == idx) {
+            *pp = c->hash_next;
+            c->hash_next = -1;
+            if (tun->active_tcp_count > 0) tun->active_tcp_count--;
+            return;
+        }
+        pp = &tun->tcp_conns[*pp].hash_next;
+    }
+}
+
 static void tun_tcp_conn_free(tun_tcp_conn_t *c) {
     if (!c || !c->in_use || c->closing) return;
     c->closing = true;
+    tun_tcp_hash_remove(c->tun, c);
     if (c->up_tcp) {
         ss_upstream_tcp_t *up = c->up_tcp;
         c->up_tcp = NULL;
@@ -375,6 +429,7 @@ static void tun_tcp_conn_free(tun_tcp_conn_t *c) {
     }
     ss_buf_free(&c->tx_buf);
     memset(c, 0, sizeof(*c));
+    c->hash_next = -1;
 }
 
 static void tun_tcp_pump_tx(tun_tcp_conn_t *c) {
@@ -388,6 +443,7 @@ static void tun_tcp_pump_tx(tun_tcp_conn_t *c) {
         inflight -= 1;
     }
 
+    uint64_t now = 0;
     size_t total_queued = ss_buf_readable(&c->tx_buf);
     while (inflight < total_queued && inflight < peer_wnd) {
         size_t unsent = total_queued - inflight;
@@ -407,7 +463,8 @@ static void tun_tcp_pump_tx(tun_tcp_conn_t *c) {
                              seg_ptr, seg_len);
         c->snd_nxt += (uint32_t)seg_len;
         inflight += (uint32_t)seg_len;
-        c->last_tx_ms = ss_now_ms();
+        if (now == 0) now = ss_now_ms();
+        c->last_tx_ms = now;
     }
 
     if (c->upstream_eof && !c->fin_sent && ss_buf_readable(&c->tx_buf) == inflight) {
@@ -421,7 +478,8 @@ static void tun_tcp_pump_tx(tun_tcp_conn_t *c) {
                              NULL, 0);
         c->snd_nxt += 1;
         c->fin_sent = true;
-        c->last_tx_ms = ss_now_ms();
+        if (now == 0) now = ss_now_ms();
+        c->last_tx_ms = now;
     }
 }
 
@@ -437,6 +495,10 @@ static void on_tun_upstream_tcp_data(ss_upstream_tcp_t *up, const uint8_t *data,
         return;
     }
     tun_tcp_pump_tx(c);
+    if (c->in_use && !c->closing && c->up_tcp &&
+        ss_buf_readable(&c->tx_buf) >= TUN_TCP_TX_HIGH_WATERMARK) {
+        ss_upstream_tcp_set_read_paused(c->up_tcp, true);
+    }
 }
 
 static void on_tun_upstream_tcp_writable(ss_upstream_tcp_t *up, void *arg) {
@@ -472,8 +534,9 @@ static void on_tun_upstream_tcp_close(ss_upstream_tcp_t *up, void *arg) {
 static tun_tcp_conn_t *find_tun_tcp_conn(ss_utun_t *tun,
                                          uint32_t src_ip, uint16_t src_port,
                                          uint32_t dst_ip, uint16_t dst_port) {
-    for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
-        tun_tcp_conn_t *c = &tun->tcp_conns[i];
+    uint32_t b = tun_tuple_hash(src_ip, src_port, dst_ip, dst_port);
+    for (int16_t idx = tun->tcp_buckets[b]; idx >= 0; idx = tun->tcp_conns[idx].hash_next) {
+        tun_tcp_conn_t *c = &tun->tcp_conns[idx];
         if (c->in_use &&
             c->client_ip == src_ip && c->client_port == src_port &&
             c->dst_ip == dst_ip && c->dst_port == dst_port) {
@@ -547,10 +610,12 @@ static void handle_tun_tcp_packet(ss_utun_t *tun,
         memset(c, 0, sizeof(*c));
         c->tun = tun;
         c->in_use = true;
+        c->hash_next = -1;
         c->client_ip = src_ip;
         c->client_port = src_port;
         c->dst_ip = dst_ip;
         c->dst_port = dst_port;
+        tun_tcp_hash_insert(tun, c);
         c->rcv_nxt = seq + 1;
         parse_tcp_syn_options(tcp, doff, &c->wscale_enabled, &c->peer_wscale);
         c->our_wscale = c->wscale_enabled ? TUN_TCP_OUR_WSCALE : 0;
@@ -619,6 +684,9 @@ static void handle_tun_tcp_packet(ss_utun_t *tun,
                 ss_buf_consume(&c->tx_buf, data_acked);
                 c->snd_una += (uint32_t)data_acked;
                 newly_acked -= (uint32_t)data_acked;
+                if (c->up_tcp && ss_buf_readable(&c->tx_buf) <= TUN_TCP_TX_LOW_WATERMARK) {
+                    ss_upstream_tcp_set_read_paused(c->up_tcp, false);
+                }
             }
             if (c->fin_sent && newly_acked == 1 && ack == c->snd_nxt) {
                 c->fin_acked = true;
@@ -707,13 +775,39 @@ static void handle_tun_tcp_packet(ss_utun_t *tun,
 
 /* ---------------- Userspace UDP NAT & DNS Handler ---------------- */
 
+static void tun_udp_hash_insert(ss_utun_t *tun, tun_udp_flow_t *f) {
+    int16_t idx = (int16_t)(f - tun->udp_flows);
+    uint32_t b = tun_tuple_hash(f->client_ip, f->client_port, f->orig_dst_ip, f->orig_dst_port);
+    f->hash_next = tun->udp_buckets[b];
+    tun->udp_buckets[b] = idx;
+    tun->active_udp_count++;
+}
+
+static void tun_udp_hash_remove(ss_utun_t *tun, tun_udp_flow_t *f) {
+    if (!tun) return;
+    int16_t idx = (int16_t)(f - tun->udp_flows);
+    uint32_t b = tun_tuple_hash(f->client_ip, f->client_port, f->orig_dst_ip, f->orig_dst_port);
+    int16_t *pp = &tun->udp_buckets[b];
+    while (*pp >= 0) {
+        if (*pp == idx) {
+            *pp = f->hash_next;
+            f->hash_next = -1;
+            if (tun->active_udp_count > 0) tun->active_udp_count--;
+            return;
+        }
+        pp = &tun->udp_flows[*pp].hash_next;
+    }
+}
+
 static void tun_udp_flow_free(tun_udp_flow_t *f) {
     if (!f || !f->in_use) return;
+    tun_udp_hash_remove(f->tun, f);
     if (f->up_udp) {
         ss_upstream_udp_close(f->up_udp);
         f->up_udp = NULL;
     }
     memset(f, 0, sizeof(*f));
+    f->hash_next = -1;
 }
 
 static void on_tun_upstream_udp_pkt(ss_upstream_udp_t *up,
@@ -737,33 +831,50 @@ static void on_tun_upstream_udp_pkt(ss_upstream_udp_t *up,
                         payload, len);
 }
 
-static tun_udp_flow_t *get_or_create_udp_flow(ss_utun_t *tun,
-                                              uint32_t src_ip, uint16_t src_port,
-                                              uint32_t dst_ip, uint16_t dst_port) {
-    uint64_t oldest = UINT64_MAX;
-    tun_udp_flow_t *slot = NULL;
-    for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
-        tun_udp_flow_t *f = &tun->udp_flows[i];
+static tun_udp_flow_t *find_tun_udp_flow(ss_utun_t *tun,
+                                         uint32_t src_ip, uint16_t src_port,
+                                         uint32_t dst_ip, uint16_t dst_port) {
+    uint32_t b = tun_tuple_hash(src_ip, src_port, dst_ip, dst_port);
+    for (int16_t idx = tun->udp_buckets[b]; idx >= 0; idx = tun->udp_flows[idx].hash_next) {
+        tun_udp_flow_t *f = &tun->udp_flows[idx];
         if (f->in_use && f->client_ip == src_ip && f->client_port == src_port &&
             f->orig_dst_ip == dst_ip && f->orig_dst_port == dst_port) {
             return f;
         }
-        if (!f->in_use && !slot) {
+    }
+    return NULL;
+}
+
+static tun_udp_flow_t *get_or_create_udp_flow(ss_utun_t *tun,
+                                              uint32_t src_ip, uint16_t src_port,
+                                              uint32_t dst_ip, uint16_t dst_port) {
+    tun_udp_flow_t *existing = find_tun_udp_flow(tun, src_ip, src_port, dst_ip, dst_port);
+    if (existing) {
+        return existing;
+    }
+
+    uint64_t oldest = UINT64_MAX;
+    tun_udp_flow_t *slot = NULL;
+    tun_udp_flow_t *oldest_slot = NULL;
+    for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
+        tun_udp_flow_t *f = &tun->udp_flows[i];
+        if (!f->in_use) {
             slot = f;
+            break;
+        }
+        if (f->last_active_ms < oldest) {
+            oldest = f->last_active_ms;
+            oldest_slot = f;
         }
     }
     if (!slot) {
-        for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
-            if (tun->udp_flows[i].last_active_ms < oldest) {
-                oldest = tun->udp_flows[i].last_active_ms;
-                slot = &tun->udp_flows[i];
-            }
-        }
+        slot = oldest_slot;
         if (slot) tun_udp_flow_free(slot);
     }
     if (!slot) return NULL;
     memset(slot, 0, sizeof(*slot));
     slot->tun = tun;
+    slot->hash_next = -1;
     slot->up_udp = ss_upstream_udp_open(tun->app, on_tun_upstream_udp_pkt, slot);
     if (!slot->up_udp) {
         return NULL;
@@ -774,6 +885,7 @@ static tun_udp_flow_t *get_or_create_udp_flow(ss_utun_t *tun,
     slot->orig_dst_ip = dst_ip;
     slot->orig_dst_port = dst_port;
     slot->last_active_ms = ss_now_ms();
+    tun_udp_hash_insert(tun, slot);
     return slot;
 }
 
@@ -1022,42 +1134,46 @@ static void utun_maint_timer_cb(ss_loop_t *loop, ss_timer_t *t) {
         }
     }
 
-    for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
-        tun_tcp_conn_t *c = &tun->tcp_conns[i];
-        if (!c->in_use) continue;
+    if (tun->active_tcp_count > 0) {
+        for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
+            tun_tcp_conn_t *c = &tun->tcp_conns[i];
+            if (!c->in_use) continue;
 
-        /* Idle or half-closed timeout */
-        uint64_t max_idle = (c->fin_sent || c->got_peer_fin || !c->syn_acked) ? 10000ULL : 300000ULL;
-        if (now - c->last_active_ms > max_idle) {
-            tun_tcp_conn_free(c);
-            continue;
-        }
-
-        /* Retransmission of unacknowledged SYN|ACK, data, or FIN */
-        if (c->snd_una != c->snd_nxt && (now - c->last_tx_ms >= c->rto_ms)) {
-            if (!c->syn_acked) {
-                tun_send_tcp_synack(tun, c);
-            } else if (ss_buf_readable(&c->tx_buf) > 0) {
-                size_t rlen = ss_buf_readable(&c->tx_buf);
-                if (rlen > TUN_TCP_MSS) rlen = TUN_TCP_MSS;
-                tun_send_tcp_segment(tun, c->dst_ip, c->dst_port, c->client_ip, c->client_port,
-                                     c->snd_una, c->rcv_nxt, TCP_ACK | TCP_PSH,
-                                     tun_tcp_advertised_wnd(c), false,
-                                     ss_buf_read_ptr(&c->tx_buf), rlen);
-            } else if (c->fin_sent && !c->fin_acked) {
-                tun_send_tcp_segment(tun, c->dst_ip, c->dst_port, c->client_ip, c->client_port,
-                                     c->snd_una, c->rcv_nxt, TCP_FIN | TCP_ACK,
-                                     tun_tcp_advertised_wnd(c), false, NULL, 0);
+            /* Idle or half-closed timeout */
+            uint64_t max_idle = (c->fin_sent || c->got_peer_fin || !c->syn_acked) ? 10000ULL : 300000ULL;
+            if (now - c->last_active_ms > max_idle) {
+                tun_tcp_conn_free(c);
+                continue;
             }
-            c->last_tx_ms = now;
-            if (c->rto_ms < 2400) c->rto_ms *= 2;
+
+            /* Retransmission of unacknowledged SYN|ACK, data, or FIN */
+            if (c->snd_una != c->snd_nxt && (now - c->last_tx_ms >= c->rto_ms)) {
+                if (!c->syn_acked) {
+                    tun_send_tcp_synack(tun, c);
+                } else if (ss_buf_readable(&c->tx_buf) > 0) {
+                    size_t rlen = ss_buf_readable(&c->tx_buf);
+                    if (rlen > TUN_TCP_MSS) rlen = TUN_TCP_MSS;
+                    tun_send_tcp_segment(tun, c->dst_ip, c->dst_port, c->client_ip, c->client_port,
+                                         c->snd_una, c->rcv_nxt, TCP_ACK | TCP_PSH,
+                                         tun_tcp_advertised_wnd(c), false,
+                                         ss_buf_read_ptr(&c->tx_buf), rlen);
+                } else if (c->fin_sent && !c->fin_acked) {
+                    tun_send_tcp_segment(tun, c->dst_ip, c->dst_port, c->client_ip, c->client_port,
+                                         c->snd_una, c->rcv_nxt, TCP_FIN | TCP_ACK,
+                                         tun_tcp_advertised_wnd(c), false, NULL, 0);
+                }
+                c->last_tx_ms = now;
+                if (c->rto_ms < 2400) c->rto_ms *= 2;
+            }
         }
     }
 
-    for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
-        tun_udp_flow_t *f = &tun->udp_flows[i];
-        if (f->in_use && (now - f->last_active_ms > 60000ULL)) {
-            tun_udp_flow_free(f);
+    if (tun->active_udp_count > 0) {
+        for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
+            tun_udp_flow_t *f = &tun->udp_flows[i];
+            if (f->in_use && (now - f->last_active_ms > 60000ULL)) {
+                tun_udp_flow_free(f);
+            }
         }
     }
 }
@@ -1066,14 +1182,18 @@ static bool utun_is_fakeip_active(struct in_addr fake_ip, void *ctx) {
     const ss_utun_t *tun = (const ss_utun_t *)ctx;
     if (!tun) return false;
     uint32_t ip = fake_ip.s_addr;
-    for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
-        if (tun->tcp_conns[i].in_use && tun->tcp_conns[i].dst_ip == ip) {
-            return true;
+    if (tun->active_tcp_count > 0) {
+        for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
+            if (tun->tcp_conns[i].in_use && tun->tcp_conns[i].dst_ip == ip) {
+                return true;
+            }
         }
     }
-    for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
-        if (tun->udp_flows[i].in_use && tun->udp_flows[i].orig_dst_ip == ip) {
-            return true;
+    if (tun->active_udp_count > 0) {
+        for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
+            if (tun->udp_flows[i].in_use && tun->udp_flows[i].orig_dst_ip == ip) {
+                return true;
+            }
         }
     }
     return false;
@@ -1082,6 +1202,16 @@ static bool utun_is_fakeip_active(struct in_addr fake_ip, void *ctx) {
 static ss_utun_t *utun_init_common(ss_app_ctx_t *app, ss_fakedns_t *fakedns, int fd, bool is_kernel) {
     ss_utun_t *tun = (ss_utun_t *)calloc(1, sizeof(*tun));
     if (!tun) return NULL;
+    for (size_t i = 0; i < TUN_HASH_BUCKETS; i++) {
+        tun->tcp_buckets[i] = -1;
+        tun->udp_buckets[i] = -1;
+    }
+    for (size_t i = 0; i < TUN_MAX_TCP_CONNS; i++) {
+        tun->tcp_conns[i].hash_next = -1;
+    }
+    for (size_t i = 0; i < TUN_MAX_UDP_FLOWS; i++) {
+        tun->udp_flows[i].hash_next = -1;
+    }
     tun->app = app;
     tun->fakedns = fakedns;
     tun->is_kernel_utun = is_kernel;
@@ -1344,7 +1474,7 @@ void ss_utun_refresh_server_bypass(ss_utun_t *tun) {
 
 ss_utun_t *ss_utun_start(ss_app_ctx_t *app, ss_fakedns_t *fakedns, char *err, size_t err_len) {
     if (!app || !fakedns) return NULL;
-    if (getuid() != 0) {
+    if (geteuid() != 0) {
         if (err) snprintf(err, err_len, "TUN mode requires root privileges (run with sudo)");
         return NULL;
     }

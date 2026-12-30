@@ -52,6 +52,11 @@ ssize_t ss2022_udp_pack_client_packet(ss2022_udp_session_t *sess,
         return -1;
     }
 
+    /* Prevent 64-bit packet_id wraparound, which would reuse AES-GCM nonces for this session_id */
+    if (sess->next_packet_id == UINT64_MAX) {
+        return -1;
+    }
+
     /* Keep UDP padding modest so we never exceed path MTU */
     uint16_t pad_len = (payload_len < 512) ? ss_crypto_random_range(0, 32) : 0;
     uint64_t pkt_id = sess->next_packet_id++;
@@ -102,11 +107,13 @@ ssize_t ss2022_udp_pack_client_packet(ss2022_udp_session_t *sess,
     uint8_t eih_buf[SS2022_MAX_PSK_CHAIN * 16];
     size_t eih_len = 0;
     if (ss2022_build_udp_eih(node, sep_plain, eih_buf, &eih_len) != 0) {
+        sodium_memzero(sep_plain, sizeof(sep_plain));
         return -1;
     }
 
     size_t body_len = 1 + 8 + 2 + (size_t)pad_len + (size_t)addr_len + payload_len;
     if (body_len > sizeof(body_plain) || out_cap < 16 + eih_len + body_len + SS2022_AEAD_TAG_LEN) {
+        sodium_memzero(sep_plain, sizeof(sep_plain));
         return -1;
     }
 
@@ -125,19 +132,22 @@ ssize_t ss2022_udp_pack_client_packet(ss2022_udp_session_t *sess,
 
     /* Separate header is encrypted with psks[0] (iPSK0 or uPSK) */
     if (ss2022_aes_ecb_encrypt_block(node->psks[0], node->key_len, sep_plain, out_pkt) != 0) {
+        sodium_memzero(sep_plain, sizeof(sep_plain));
         return -1;
     }
     if (eih_len > 0) {
         memcpy(out_pkt + 16, eih_buf, eih_len);
     }
-    if (ss_aead_oneshot_encrypt(node->cipher,
-                                sess->client_subkey,
-                                node->key_len,
-                                sep_plain + 4,
-                                12,
-                                body_plain,
-                                bpos,
-                                out_pkt + 16 + eih_len) != 0) {
+    int enc_rc = ss_aead_oneshot_encrypt(node->cipher,
+                                         sess->client_subkey,
+                                         node->key_len,
+                                         sep_plain + 4,
+                                         12,
+                                         body_plain,
+                                         bpos,
+                                         out_pkt + 16 + eih_len);
+    sodium_memzero(sep_plain, sizeof(sep_plain));
+    if (enc_rc != 0) {
         return -1;
     }
     return (ssize_t)(16 + eih_len + bpos + SS2022_AEAD_TAG_LEN);
@@ -206,17 +216,20 @@ ssize_t ss2022_udp_unpack_server_packet(ss2022_udp_session_t *sess,
         size_t c_and_t = pkt_len - 16;
         plain_len = c_and_t - SS2022_AEAD_TAG_LEN;
         if (plain_len > sizeof(body_plain)) {
+            sodium_memzero(sep_plain, sizeof(sep_plain));
             sodium_memzero(derived_subkey, sizeof(derived_subkey));
             return -1;
         }
-        if (ss_aead_oneshot_decrypt(node->cipher,
-                                    derived_subkey,
-                                    node->key_len,
-                                    sep_plain + 4,
-                                    12,
-                                    pkt + 16,
-                                    c_and_t,
-                                    body_plain) != 0) {
+        int dec_rc = ss_aead_oneshot_decrypt(node->cipher,
+                                             derived_subkey,
+                                             node->key_len,
+                                             sep_plain + 4,
+                                             12,
+                                             pkt + 16,
+                                             c_and_t,
+                                             body_plain);
+        sodium_memzero(sep_plain, sizeof(sep_plain));
+        if (dec_rc != 0) {
             sodium_memzero(derived_subkey, sizeof(derived_subkey));
             return -1;
         }

@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure C11 native macOS Shadowsocks 2022 (**SIP022** + **SIP023**) client compiled as a standalone Apple Silicon (`arm64`) binary with zero external non-system `.dylib` dependencies.
+Pure C11 native macOS Shadowsocks 2022 (**SIP022** + **SIP023**) client compiled as a standalone macOS binary (Apple Silicon `/opt/homebrew` & Intel `/usr/local`) with zero external non-system `.dylib` dependencies.
 
 ## Key Capabilities
 
@@ -13,22 +13,30 @@ Pure C11 native macOS Shadowsocks 2022 (**SIP022** + **SIP023**) client compiled
   - **SIP023 Extensible Identity Headers** for multi-user setups (colon-separated `iPSK:uPSK`)
   - Full **TCP** stream relay & session-based **UDP** relay (`±30s` timestamp check + 2048-packet sliding-window anti-replay)
 - **IPv4 / IPv6 Dual-Stack**
-  - Remote server supports IPv4 literals, IPv6 literals (`2001:db8::1` or `[2001:db8::1]:8388`), and dual-stack domains (non-blocking async DNS + 60s in-memory cache + Happy-Eyeballs fallback).
+  - Remote server supports IPv4 literals, IPv6 literals (`2001:db8::1` or `[2001:db8::1]:8388`), and dual-stack domains (non-blocking async DNS worker pool + 60s in-memory cache + Happy-Eyeballs fallback).
   - Local listeners bind on both `127.0.0.1` and `[::1]`:
-    - **Mixed Port (`7890` default)**: Auto-detects `SOCKS5`, `HTTP` (HTTP/1.1 Keep-Alive with multi-host reuse), `HTTPS CONNECT`, and `/proxy.pac`.
-    - **Dedicated SOCKS5 Port (`1080` default)**: Supports `SOCKS5 CONNECT` and `UDP ASSOCIATE`.
+    - **Mixed Port (`7890` default)**: Auto-detects `SOCKS5`, `HTTP` (HTTP/1.1 Keep-Alive with multi-host reuse & RFC 9112 smuggling protection), `HTTPS CONNECT`, and `/proxy.pac`.
+    - **Dedicated SOCKS5 Port (`1080` default)**: Supports `SOCKS5 CONNECT` and `UDP ASSOCIATE` (with peer IP validation).
 - **Dual-Mode macOS Proxy + Sleep/Wake Self-Healing**
   - **System Proxy Mode (`--system-proxy` / `--pac`, rootless)**: Configures active macOS network services (`HTTP`, `HTTPS`, `SOCKS5`, or `PAC`), injects `launchctl` GUI environment variables, and restores original settings on exit.
-  - **Transparent TUN + Fake-IP Mode (`--tun`, requires `sudo`)**: Creates a kernel `utunN` virtual NIC (`198.18.0.1/15`, MTU `1380`) with an embedded Fake-IP DNS responder (`198.18.0.1:53`), handles IPv4 TCP/UDP translation in userspace with real-IP reverse lookup for `DIRECT` domains, binds direct outbound sockets and direct DNS queries to the physical NIC via `IP_BOUND_IF` / `IPV6_BOUND_IF` to avoid DNS hairpinning, and performs staged multi-pass route/DNS/connection recovery after macOS lid-close sleep/wake.
+  - **Transparent TUN + Fake-IP Mode (`--tun`, requires `sudo`)**: Creates a kernel `utunN` virtual NIC (`198.18.0.1/15`, MTU `1380`) with an embedded Fake-IP DNS responder (`198.18.0.1:53`), handles IPv4 TCP/UDP translation in userspace with O(1) flow/FakeDNS hash tables, binds direct outbound sockets and direct DNS queries to the physical NIC via `IP_BOUND_IF` / `IPV6_BOUND_IF` to avoid DNS hairpinning, and performs staged multi-pass route/DNS/connection recovery after macOS lid-close sleep/wake.
+- **Security, Stability & Performance Hardening**
+  - Bounded 16 MiB per-buffer cap with automatic post-burst shrink, AEAD nonce & UDP `packet_id` exhaustion fail-closed guards, `sodium_memzero` secret wiping, `0600` permissions on config/backups/control socket, zero-copy proxy `recv`, and precompiled router rules.
 
-## Build & Verify
+## Build, Test & Install
 
 ```bash
+# Build (auto-detects Homebrew prefix and OpenSSL 4 / 3, libsodium, json-c)
 make clean && make all
+
+# Run unit tests + 3 end-to-end loopback suites (IPv4/IPv6, all 3 ciphers, SIP023, UDP)
 make test
+
+# Install binary to ~/.local/bin/ss2022 (override with PREFIX=/custom/path)
+make install
 ```
 
-Compiled binaries are placed in `./bin/ss2022` (plus the unit test runner `./bin/test_crypto_protocol`).
+Compiled binaries are placed in `./bin/ss2022` (plus `./bin/test_crypto_protocol`). `make install` installs to `~/.local/bin/ss2022` (make sure `~/.local/bin` is in your `PATH`).
 
 ## Quick Start
 
@@ -53,7 +61,7 @@ cp configs/config.example.json config.json
 # Start background daemon with macOS System Proxy and rule-based routing
 ./bin/ss2022 start -c config.json --system-proxy --mode rule
 
-# Verify connectivity to Google, Gemini, and Antigravity
+# Verify connectivity to Google, Gemini, Antigravity, YouTube, and X
 ./bin/ss2022 test
 
 # Launch or restart Antigravity with proxy environment variables & flags
@@ -72,9 +80,9 @@ cp configs/config.example.json config.json
 ./bin/ss2022 stop
 
 # 2. Start TUN + System Proxy + rule-based split tunneling
-#    Note: control.sock is automatically chowned to SUDO_UID, so passing
-#    --state-dir "$HOME/.ss2022" lets you run status / mode / node / stop without sudo.
-sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-dir "$HOME/.ss2022"
+#    Note: under sudo, ss2022 automatically resolves SUDO_USER's home (~/.ss2022)
+#    and chowns control.sock to SUDO_UID, so status / mode / node / stop work without sudo.
+sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 
 # 3. Check status and connectivity (no sudo needed)
 ./bin/ss2022 status
@@ -102,7 +110,7 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-
 - `--tun`: Creates a kernel `utunN` virtual interface and sets system DNS to `198.18.0.1` for transparent IP-layer TCP/UDP and DNS interception. Requires `sudo`.
 - **Recommended combination**: `--system-proxy --mode rule --tun` covers both browsers (low-latency local proxy ports) and native/CLI apps that ignore macOS System Proxy (captured via `utun`).
 
-### Full CLI Options (`run` / `start` / `launch`)
+### Full CLI Options (`run` / `start` / `launch` / `connect test`)
 
 | Option | Short | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -122,6 +130,7 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun --state-
 | `--state-dir <dir>` | None | `~/.ss2022` | State directory for `control.sock`, `ss2022.log`, and proxy backup |
 | `--restart` | `-r` | Off | (`launch` only) Quit running processes inside `<Target>.app/Contents/` before relaunching |
 | `--new` | None | Off | (`launch` only) Open a new app instance (`open -n`) |
+| `--all` | None | Off | (`connect test` only) Test all configured remote server nodes in `config.json` |
 | `--verbose` | `-v` | Off | Enable `DEBUG`-level logging |
 | `--version` | `-V` | Off | Print version information |
 | `--help` | `-h` | Off | Show CLI usage help |
@@ -212,7 +221,7 @@ Apply changes immediately over `control.sock` without restarting:
 ./bin/ss2022 launch Antigravity --new
 ```
 
-### `import` / `keygen` / `test` / `service` — Utilities & LaunchAgent
+### `import` / `keygen` / `test` / `connect test` / `service` — Utilities & LaunchAgent
 
 ```bash
 # Import an ss:// URI into a config file (defaults to ./config.json)
@@ -223,11 +232,17 @@ Apply changes immediately over `control.sock` without restarting:
 ./bin/ss2022 keygen 2022-blake3-aes-128-gcm
 ./bin/ss2022 keygen 2022-blake3-chacha20-poly1305
 
-# End-to-end connectivity test (defaults to Google, Gemini, and Antigravity; or pass a custom URL)
+# End-to-end proxy test (defaults to Google, Gemini, Antigravity, YouTube, and X; or pass a custom URL)
 ./bin/ss2022 test
 ./bin/ss2022 test https://api.github.com
 
-# Install / remove macOS login LaunchAgent (~/Library/LaunchAgents/com.carbon.ss2022.plist)
+# Direct server connectivity test (no running daemon required: DNS resolve, TCP connect, SS-2022 TCP handshake & UDP probe)
+./bin/ss2022 connect test -c config.json
+./bin/ss2022 connect test --all -c config.json
+./bin/ss2022 connect test 1 -c config.json
+./bin/ss2022 connect test -u 'ss://2022-blake3-aes-256-gcm:<BASE64_PSK>@<SERVER>:8388#Node'
+
+# Install / remove macOS login LaunchAgent (~/Library/LaunchAgents/com.carbon.ss2022.plist via launchctl bootstrap/bootout)
 ./bin/ss2022 service install -c config.json --system-proxy
 ./bin/ss2022 service uninstall
 ```
@@ -286,13 +301,14 @@ Rules are evaluated top-to-bottom on first match. Supported types and actions (`
 - `DOMAIN-SUFFIX,<suffix>,<ACTION>`: Matches the domain and all subdomains (e.g. `DOMAIN-SUFFIX,qq.com,DIRECT`).
 - `DOMAIN-KEYWORD,<keyword>,<ACTION>`: Matches any domain containing the keyword (e.g. `DOMAIN-KEYWORD,google,PROXY`).
 - `IP-CIDR,<cidr>,<ACTION>`: Matches an IPv4 CIDR block (e.g. `IP-CIDR,192.168.0.0/16,DIRECT`).
+- `IP-CIDR6,<cidr6>,<ACTION>`: Matches an IPv6 CIDR block (e.g. `IP-CIDR6,fc00::/7,DIRECT`).
 - `FINAL,<ACTION>`: Fallback rule when no prior rule matches (typically `FINAL,PROXY`).
 
 > CLI flags (`--mode`, `--system-proxy`, `--tun`, `-l`, `-S`, etc.) always override matching fields in `config.json`.
 
 ## Logs & Troubleshooting
 
-- **Inspect daemon logs**: `tail -f ~/.ss2022/ss2022.log` (when running under `sudo` without `--state-dir`, logs may live in `/var/root/.ss2022`; pass `--state-dir "$HOME/.ss2022"` for consistent paths and non-root control).
+- **Inspect daemon logs**: `tail -f ~/.ss2022/ss2022.log` (even under `sudo`, `ss2022` resolves `SUDO_USER`'s home directory automatically for `~/.ss2022` and `control.sock`; you can still override with `--state-dir`).
 - **After macOS sleep/wake**: TUN mode detects sleep/wake clock jumps and runs staged route, DNS, and stale-connection recovery automatically within seconds; check `./bin/ss2022 status` or `Repairing TUN network state` in the log if a network switch just occurred.
 - **Restoring leftover system proxy after an unexpected crash**: Run `./bin/ss2022 stop` or `./bin/ss2022 proxy off` to restore original macOS proxy and DNS settings from `~/.ss2022/macos_proxy_backup.json`.
 

@@ -85,16 +85,20 @@ ssize_t ss2022_tcp_pack_client_handshake(ss2022_tcp_stream_t *st,
     ss_write_u16be(fixed_plain + 9, var_hdr_len);
 
     uint8_t fixed_enc[11 + SS2022_AEAD_TAG_LEN];
-    if (ss_aead_encrypt_next(&st->tx_aead, fixed_plain, sizeof(fixed_plain), fixed_enc) != 0) {
+    int fixed_rc = ss_aead_encrypt_next(&st->tx_aead, fixed_plain, sizeof(fixed_plain), fixed_enc);
+    sodium_memzero(fixed_plain, sizeof(fixed_plain));
+    if (fixed_rc != 0) {
         return -1;
     }
 
-    /* 3) Variable-length request header plaintext */
-    uint8_t *var_plain = (uint8_t *)malloc((size_t)var_hdr_len + SS2022_AEAD_TAG_LEN + (size_t)var_hdr_len);
+    /* 3) Variable-length request header plaintext (stack fast-path avoids heap alloc on typical handshakes) */
+    uint8_t var_plain_stack[4096];
+    uint8_t *var_plain = (var_hdr_len <= sizeof(var_plain_stack))
+                             ? var_plain_stack
+                             : (uint8_t *)malloc((size_t)var_hdr_len);
     if (!var_plain) {
         return -1;
     }
-    uint8_t *var_enc = var_plain + var_hdr_len;
 
     size_t pos = 0;
     memcpy(var_plain + pos, addr_buf, (size_t)addr_len);
@@ -110,24 +114,34 @@ ssize_t ss2022_tcp_pack_client_handshake(ss2022_tcp_stream_t *st,
         pos += take_init;
     }
 
-    if (ss_aead_encrypt_next(&st->tx_aead, var_plain, var_hdr_len, var_enc) != 0) {
-        free(var_plain);
+    size_t total_wire = node->salt_len + eih_len + sizeof(fixed_enc) + (size_t)var_hdr_len + SS2022_AEAD_TAG_LEN;
+    if (ss_buf_ensure(wire_out, total_wire) != 0) {
+        sodium_memzero(var_plain, var_hdr_len);
+        if (var_plain != var_plain_stack) free(var_plain);
         return -1;
     }
 
-    size_t total_wire = node->salt_len + eih_len + sizeof(fixed_enc) + (size_t)var_hdr_len + SS2022_AEAD_TAG_LEN;
-    if (ss_buf_ensure(wire_out, total_wire) != 0) {
-        free(var_plain);
-        return -1;
-    }
+    size_t saved_len = wire_out->len;
     ss_buf_append(wire_out, st->req_salt, node->salt_len);
     if (eih_len > 0) {
         ss_buf_append(wire_out, eih_buf, eih_len);
     }
     ss_buf_append(wire_out, fixed_enc, sizeof(fixed_enc));
-    ss_buf_append(wire_out, var_enc, (size_t)var_hdr_len + SS2022_AEAD_TAG_LEN);
 
-    free(var_plain);
+    /* Encrypt variable header directly into wire_out to avoid extra ciphertext buffer + memcpy */
+    if (ss_aead_encrypt_next(&st->tx_aead,
+                             var_plain,
+                             var_hdr_len,
+                             wire_out->data + wire_out->len) != 0) {
+        wire_out->len = saved_len;
+        sodium_memzero(var_plain, var_hdr_len);
+        if (var_plain != var_plain_stack) free(var_plain);
+        return -1;
+    }
+    wire_out->len += (size_t)var_hdr_len + SS2022_AEAD_TAG_LEN;
+
+    sodium_memzero(var_plain, var_hdr_len);
+    if (var_plain != var_plain_stack) free(var_plain);
     st->handshake_sent = true;
     return (ssize_t)take_init;
 }

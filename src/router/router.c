@@ -150,21 +150,33 @@ static int compile_one_rule(const char *line, ss_compiled_rule_t *out) {
 
     if (strcasecmp(t1, "DOMAIN") == 0) {
         out->kind = SS_RULE_DOMAIN_EXACT;
-        snprintf(out->pattern, sizeof(out->pattern), "%s", t2);
+        size_t i = 0;
+        for (; t2[i] && i + 1 < sizeof(out->pattern); i++) {
+            out->pattern[i] = (char)tolower((unsigned char)t2[i]);
+        }
+        out->pattern[i] = '\0';
+        out->pattern_len = (uint16_t)i;
         return 0;
     }
     if (strcasecmp(t1, "DOMAIN-SUFFIX") == 0) {
         out->kind = SS_RULE_DOMAIN_SUFFIX;
         if (t2[0] == '.') t2++;
-        snprintf(out->pattern, sizeof(out->pattern), "%s", t2);
+        size_t i = 0;
+        for (; t2[i] && i + 1 < sizeof(out->pattern); i++) {
+            out->pattern[i] = (char)tolower((unsigned char)t2[i]);
+        }
+        out->pattern[i] = '\0';
+        out->pattern_len = (uint16_t)i;
         return 0;
     }
     if (strcasecmp(t1, "DOMAIN-KEYWORD") == 0) {
         out->kind = SS_RULE_DOMAIN_KEYWORD;
-        for (size_t i = 0; t2[i] && i + 1 < sizeof(out->pattern); i++) {
+        size_t i = 0;
+        for (; t2[i] && i + 1 < sizeof(out->pattern); i++) {
             out->pattern[i] = (char)tolower((unsigned char)t2[i]);
-            out->pattern[i + 1] = '\0';
         }
+        out->pattern[i] = '\0';
+        out->pattern_len = (uint16_t)i;
         return 0;
     }
     if (strcasecmp(t1, "IP-CIDR") == 0) {
@@ -177,6 +189,7 @@ static int compile_one_rule(const char *line, ss_compiled_rule_t *out) {
         }
         out->kind = SS_RULE_IPV4_CIDR;
         out->v4_mask = (pfx == 0) ? 0 : (~0U << (32 - pfx));
+        out->v4_net_host = ntohl(out->v4_net.s_addr) & out->v4_mask;
         return 0;
     }
     if (strcasecmp(t1, "IP-CIDR6") == 0) {
@@ -235,6 +248,8 @@ int ss_router_init(ss_router_t *r, const ss_config_t *cfg) {
     memset(r, 0, sizeof(*r));
     r->mode = cfg->mode;
     r->final_action = SS_ACTION_PROXY;
+    const char *proxy_loop = getenv("SS2022_PROXY_LOOPBACK");
+    r->proxy_loopback = (proxy_loop && strcmp(proxy_loop, "1") == 0);
 
     const ss_node_t *active = ss_config_active_node(cfg);
     if (active) {
@@ -293,24 +308,32 @@ ss_route_action_t ss_router_decide(const ss_router_t *r, const ss_addr_t *target
     /* Evaluate explicit user rules first when in RULE or PAC mode */
     if (r->mode == SS_MODE_RULE || r->mode == SS_MODE_PAC) {
         char lower_dom[SS2022_MAX_DOMAIN_LEN + 1];
+        size_t dlen = 0;
+        uint32_t v4_host = 0;
         if (target->atyp == SS_ATYP_DOMAIN) {
-            size_t i = 0;
-            for (; target->u.domain[i] && i < SS2022_MAX_DOMAIN_LEN; i++) {
-                lower_dom[i] = (char)tolower((unsigned char)target->u.domain[i]);
+            for (; target->u.domain[dlen] && dlen < SS2022_MAX_DOMAIN_LEN; dlen++) {
+                lower_dom[dlen] = (char)tolower((unsigned char)target->u.domain[dlen]);
             }
-            lower_dom[i] = '\0';
+            lower_dom[dlen] = '\0';
+        } else if (target->atyp == SS_ATYP_IPV4) {
+            v4_host = ntohl(target->u.ipv4.s_addr);
         }
 
         for (size_t i = 0; i < r->rule_count; i++) {
             const ss_compiled_rule_t *cr = &r->rules[i];
             switch (cr->kind) {
                 case SS_RULE_DOMAIN_EXACT:
-                    if (target->atyp == SS_ATYP_DOMAIN && strcasecmp(target->u.domain, cr->pattern) == 0) {
+                    if (target->atyp == SS_ATYP_DOMAIN &&
+                        dlen == cr->pattern_len &&
+                        memcmp(lower_dom, cr->pattern, dlen) == 0) {
                         return cr->action;
                     }
                     break;
                 case SS_RULE_DOMAIN_SUFFIX:
-                    if (target->atyp == SS_ATYP_DOMAIN && domain_ends_with_ci(target->u.domain, cr->pattern)) {
+                    if (target->atyp == SS_ATYP_DOMAIN &&
+                        cr->pattern_len > 0 && dlen >= cr->pattern_len &&
+                        (dlen == cr->pattern_len || lower_dom[dlen - cr->pattern_len - 1] == '.') &&
+                        memcmp(lower_dom + (dlen - cr->pattern_len), cr->pattern, cr->pattern_len) == 0) {
                         return cr->action;
                     }
                     break;
@@ -320,12 +343,8 @@ ss_route_action_t ss_router_decide(const ss_router_t *r, const ss_addr_t *target
                     }
                     break;
                 case SS_RULE_IPV4_CIDR:
-                    if (target->atyp == SS_ATYP_IPV4) {
-                        uint32_t v = ntohl(target->u.ipv4.s_addr);
-                        uint32_t n = ntohl(cr->v4_net.s_addr);
-                        if ((v & cr->v4_mask) == (n & cr->v4_mask)) {
-                            return cr->action;
-                        }
+                    if (target->atyp == SS_ATYP_IPV4 && (v4_host & cr->v4_mask) == cr->v4_net_host) {
+                        return cr->action;
                     }
                     break;
                 case SS_RULE_IPV6_CIDR:
@@ -345,8 +364,7 @@ ss_route_action_t ss_router_decide(const ss_router_t *r, const ss_addr_t *target
     }
 
     /* GLOBAL mode: bypass LAN/loopback unless explicitly directed via env SS2022_PROXY_LOOPBACK=1 (for local E2E testing) */
-    const char *proxy_loop = getenv("SS2022_PROXY_LOOPBACK");
-    if (!(proxy_loop && strcmp(proxy_loop, "1") == 0)) {
+    if (!r->proxy_loopback) {
         if (ss_router_is_private_or_loopback(target)) {
             return SS_ACTION_DIRECT;
         }

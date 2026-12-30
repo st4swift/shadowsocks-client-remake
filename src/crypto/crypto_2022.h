@@ -17,6 +17,7 @@ typedef struct {
     size_t key_len;
     uint8_t nonce[SS2022_AEAD_NONCE_LEN];
     bool is_encrypt;
+    bool exhausted;
     EVP_CIPHER_CTX *evp;
 } ss_aead_ctx_t;
 

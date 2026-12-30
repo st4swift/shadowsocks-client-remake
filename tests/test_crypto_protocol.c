@@ -484,6 +484,221 @@ static void test_utun_userspace_packet_stack(void) {
     printf("[PASS] Userspace utun IPv4/TCP/UDP checksums, TCP SYN|ACK handshake & Fake-IP interception\n");
 }
 
+/* 5. Verify ss_buf_t hard cap (16 MiB) and post-burst shrink (>64 KiB -> 16 KiB) */
+static void test_buffer_limits_and_shrink(void) {
+    ss_buf_t b;
+    assert(ss_buf_init(&b, 1024) == 0);
+
+    /* Burst growth above 64 KiB */
+    uint8_t *chunk = (uint8_t *)calloc(1, 256 * 1024);
+    assert(chunk != NULL);
+    assert(ss_buf_append(&b, chunk, 256 * 1024) == 0);
+    assert(b.cap >= 256 * 1024);
+
+    /* Consuming all bytes should shrink capacity back to 16 KiB */
+    ss_buf_consume(&b, ss_buf_readable(&b));
+    assert(ss_buf_readable(&b) == 0);
+    assert(b.cap == 16 * 1024);
+
+    /* Resetting after burst should also shrink capacity back to 16 KiB */
+    assert(ss_buf_append(&b, chunk, 128 * 1024) == 0);
+    assert(b.cap >= 128 * 1024);
+    ss_buf_reset(&b);
+    assert(b.cap == 16 * 1024);
+
+    /* Growth beyond 16 MiB hard cap must be rejected safely without corrupting buffer */
+    assert(ss_buf_ensure(&b, 17 * 1024 * 1024) != 0);
+    assert(b.data != NULL && b.cap == 16 * 1024);
+
+    free(chunk);
+    ss_buf_free(&b);
+    printf("[PASS] ss_buf_t 16 MiB cap enforcement & post-burst shrink-on-drain\n");
+}
+
+/* 6. Verify security hardening: HTTP smuggling defense, AEAD nonce exhaustion, UDP packet_id exhaustion */
+static void test_security_hardening(void) {
+    ss_config_t cfg;
+    ss_config_init_defaults(&cfg);
+    ss_router_t router;
+    ss_router_init(&router, &cfg);
+    ss_app_ctx_t app;
+    memset(&app, 0, sizeof(app));
+    app.cfg = &cfg;
+    app.router = &router;
+
+    ss_buf_t rx, tx, init_p;
+    ss_buf_init(&rx, 512);
+    ss_buf_init(&tx, 512);
+    ss_buf_init(&init_p, 512);
+    ss_addr_t target;
+    bool close_after = false;
+    ss_http_req_info_t rinfo;
+
+    /* (a) Reject CL + TE smuggling (RFC 9112 §6.3) */
+    const char *cl_te =
+        "POST http://example.com/submit HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Length: 5\r\n"
+        "Transfer-Encoding: chunked\r\n\r\n";
+    ss_buf_append(&rx, cl_te, strlen(cl_te));
+    assert(ss_inbound_handle_http_header(&app, &rx, &tx, &target, &init_p, &close_after, &rinfo) == 1);
+    assert(close_after == true);
+    assert(ss_buf_readable(&init_p) == 0);
+    ss_buf_append(&tx, "", 1);
+    assert(strstr((const char *)ss_buf_read_ptr(&tx), "400 Bad Request") != NULL);
+
+    /* (b) Reject conflicting duplicate Content-Length */
+    ss_buf_reset(&rx); ss_buf_reset(&tx); ss_buf_reset(&init_p); close_after = false;
+    const char *dup_cl =
+        "POST http://example.com/submit HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Length: 5\r\n"
+        "Content-Length: 10\r\n\r\n";
+    ss_buf_append(&rx, dup_cl, strlen(dup_cl));
+    assert(ss_inbound_handle_http_header(&app, &rx, &tx, &target, &init_p, &close_after, &rinfo) == 1);
+    assert(close_after == true);
+    assert(ss_buf_readable(&init_p) == 0);
+
+    /* (c) Reject non-digit trailing garbage in Content-Length */
+    ss_buf_reset(&rx); ss_buf_reset(&tx); ss_buf_reset(&init_p); close_after = false;
+    const char *bad_cl =
+        "POST http://example.com/submit HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Length: 12abc\r\n\r\n";
+    ss_buf_append(&rx, bad_cl, strlen(bad_cl));
+    assert(ss_inbound_handle_http_header(&app, &rx, &tx, &target, &init_p, &close_after, &rinfo) == 1);
+    assert(close_after == true);
+
+    /* (d) Identical duplicate Content-Length remains valid */
+    ss_buf_reset(&rx); ss_buf_reset(&tx); ss_buf_reset(&init_p); close_after = false;
+    const char *same_cl =
+        "POST http://example.com/submit HTTP/1.1\r\n"
+        "Host: example.com\r\n"
+        "Content-Length: 7\r\n"
+        "Content-Length: 7\r\n\r\n";
+    ss_buf_append(&rx, same_cl, strlen(same_cl));
+    assert(ss_inbound_handle_http_header(&app, &rx, &tx, &target, &init_p, &close_after, &rinfo) == 3);
+    assert(rinfo.req_content_length == 7);
+
+    ss_buf_free(&rx);
+    ss_buf_free(&tx);
+    ss_buf_free(&init_p);
+
+    /* (e) AEAD nonce wraparound fails closed */
+    uint8_t key[32];
+    ss_crypto_random_bytes(key, sizeof(key));
+    ss_aead_ctx_t aead;
+    assert(ss_aead_ctx_init(&aead, SS_CIPHER_2022_BLAKE3_AES_256_GCM, key, 32, true) == 0);
+    memset(aead.nonce, 0xFF, sizeof(aead.nonce));
+    uint8_t pt[4] = {1, 2, 3, 4}, ct[32];
+    assert(ss_aead_encrypt_next(&aead, pt, sizeof(pt), ct) == 0);
+    assert(aead.exhausted == true);
+    assert(ss_aead_encrypt_next(&aead, pt, sizeof(pt), ct) != 0);
+    ss_aead_ctx_free(&aead);
+
+    /* (f) UDP next_packet_id == UINT64_MAX fails closed to prevent nonce reuse */
+    ss_node_t node;
+    memset(&node, 0, sizeof(node));
+    snprintf(node.server, sizeof(node.server), "127.0.0.1");
+    node.server_port = 8388;
+    snprintf(node.method, sizeof(node.method), "2022-blake3-aes-256-gcm");
+    char b64[64], err[128];
+    ss_base64_encode(key, 32, b64, sizeof(b64));
+    snprintf(node.password, sizeof(node.password), "%s", b64);
+    assert(ss_node_validate_and_parse_keys(&node, err, sizeof(err)) == 0);
+
+    ss2022_udp_session_t usess;
+    assert(ss2022_udp_session_init(&usess, &node) == 0);
+    usess.next_packet_id = UINT64_MAX;
+    ss_addr_t utarget;
+    ss_addr_set_host_port(&utarget, "8.8.8.8", 53);
+    uint8_t upkt[512];
+    assert(ss2022_udp_pack_client_packet(&usess, &utarget, pt, sizeof(pt), upkt, sizeof(upkt)) < 0);
+    ss2022_udp_session_free(&usess);
+
+    printf("[PASS] Security hardening (HTTP smuggling defense, AEAD nonce & UDP packet_id exhaustion)\n");
+}
+
+/* 7. Verify performance hot-path optimizations: precompiled router rules, FakeDNS O(1) real-IP hash & eviction, chunked checksum */
+static void test_perf_hotpaths(void) {
+    /* (a) Precompiled router case-insensitive DOMAIN / DOMAIN-SUFFIX / IP-CIDR boundary checks */
+    ss_config_t cfg;
+    ss_config_init_defaults(&cfg);
+    cfg.mode = SS_MODE_RULE;
+    snprintf(cfg.rules[cfg.rule_count++], sizeof(cfg.rules[0]), "DOMAIN,Api.Example.COM,REJECT");
+    snprintf(cfg.rules[cfg.rule_count++], sizeof(cfg.rules[0]), "DOMAIN-SUFFIX,Google.COM,PROXY");
+    snprintf(cfg.rules[cfg.rule_count++], sizeof(cfg.rules[0]), "IP-CIDR,203.0.113.0/24,DIRECT");
+    snprintf(cfg.rules[cfg.rule_count++], sizeof(cfg.rules[0]), "FINAL,DIRECT");
+
+    ss_router_t router;
+    assert(ss_router_init(&router, &cfg) == 0);
+
+    ss_addr_t a;
+    ss_addr_set_host_port(&a, "API.example.com", 443);
+    assert(ss_router_decide(&router, &a) == SS_ACTION_REJECT);
+    ss_addr_set_host_port(&a, "sub.GOOGLE.com", 443);
+    assert(ss_router_decide(&router, &a) == SS_ACTION_PROXY);
+    ss_addr_set_host_port(&a, "google.com", 443);
+    assert(ss_router_decide(&router, &a) == SS_ACTION_PROXY);
+    /* Must NOT false-match suffix boundary */
+    ss_addr_set_host_port(&a, "notgoogle.com", 443);
+    assert(ss_router_decide(&router, &a) == SS_ACTION_DIRECT);
+    ss_addr_set_host_port(&a, "203.0.113.42", 443);
+    assert(ss_router_decide(&router, &a) == SS_ACTION_DIRECT);
+
+    /* (b) FakeDNS O(1) real-IP hash table store, lookup & ring eviction across >2048 unique IPs */
+    ss_fakedns_t *fakedns = ss_fakedns_create(&router);
+    assert(fakedns != NULL);
+
+    for (uint32_t i = 0; i < 2100; i++) {
+        uint8_t resp[128];
+        memset(resp, 0, sizeof(resp));
+        ss_write_u16be(resp + 0, (uint16_t)(i + 1));
+        ss_write_u16be(resp + 2, 0x8180); /* QR=1, NOERROR */
+        ss_write_u16be(resp + 4, 1);      /* QDCOUNT=1 */
+        ss_write_u16be(resp + 6, 1);      /* ANCOUNT=1 */
+        char label[16];
+        int llen = snprintf(label, sizeof(label), "h%u", i);
+        size_t pos = 12;
+        resp[pos++] = (uint8_t)llen;
+        memcpy(resp + pos, label, (size_t)llen); pos += (size_t)llen;
+        resp[pos++] = 4; memcpy(resp + pos, "test", 4); pos += 4;
+        resp[pos++] = 0;
+        ss_write_u16be(resp + pos, 1); pos += 2; /* QTYPE=A */
+        ss_write_u16be(resp + pos, 1); pos += 2; /* QCLASS=IN */
+        /* Answer: pointer to offset 12 */
+        resp[pos++] = 0xC0; resp[pos++] = 0x0C;
+        ss_write_u16be(resp + pos, 1); pos += 2;   /* TYPE=A */
+        ss_write_u16be(resp + pos, 1); pos += 2;   /* CLASS=IN */
+        ss_write_u32be(resp + pos, 300); pos += 4; /* TTL=300 */
+        ss_write_u16be(resp + pos, 4); pos += 2;   /* RDLENGTH=4 */
+        uint32_t ip_nbo = htonl(0x0B000001U + i);
+        memcpy(resp + pos, &ip_nbo, 4); pos += 4;
+        ss_fakedns_record_dns_reply(fakedns, resp, pos);
+    }
+
+    char out_dom[128];
+    /* First 52 entries were evicted by ring cursor; entry 0 must not be found */
+    struct in_addr ip0 = { .s_addr = htonl(0x0B000001U) };
+    assert(ss_fakedns_lookup_real_ip(ip0, out_dom, sizeof(out_dom), fakedns) == false);
+    /* Latest entries must be found in O(1) */
+    struct in_addr ip_last = { .s_addr = htonl(0x0B000001U + 2099) };
+    assert(ss_fakedns_lookup_real_ip(ip_last, out_dom, sizeof(out_dom), fakedns) == true);
+    assert(strcmp(out_dom, "h2099.test") == 0);
+    ss_fakedns_destroy(fakedns);
+
+    /* (c) Verify chunked RFC 1071 checksum on odd & even L4 payloads */
+    uint32_t sip = htonl(0xC6120001U), dip = htonl(0xC6120002U);
+    uint8_t odd_tcp[37];
+    for (size_t i = 0; i < sizeof(odd_tcp); i++) odd_tcp[i] = (uint8_t)(i * 7 + 3);
+    odd_tcp[16] = 0; odd_tcp[17] = 0;
+    uint16_t csum = ss_l4_ipv4_checksum(sip, dip, IPPROTO_TCP, odd_tcp, sizeof(odd_tcp));
+    memcpy(odd_tcp + 16, &csum, 2);
+    assert(ss_l4_ipv4_checksum(sip, dip, IPPROTO_TCP, odd_tcp, sizeof(odd_tcp)) == 0);
+
+    printf("[PASS] Performance hot-path verification (precompiled router, O(1) real-IP hash, chunked checksum)\n");
+}
+
 int main(void) {
     assert(ss_crypto_global_init() == 0);
     ss_log_init(SS_LOG_WARN, NULL);
@@ -492,6 +707,9 @@ int main(void) {
     test_sip022_sip023_crypto();
     test_uri_router_and_fakedns();
     test_utun_userspace_packet_stack();
+    test_buffer_limits_and_shrink();
+    test_security_hardening();
+    test_perf_hotpaths();
 
     printf("\nAll unit tests passed successfully!\n");
     return 0;

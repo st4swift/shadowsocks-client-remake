@@ -1,0 +1,24 @@
+# Build artifacts
+build/
+bin/
+*.o
+*.d
+*.a
+*.dylib
+
+# Local configs containing server credentials & runtime state
+aa.json
+config.json
+*.local.json
+macos_proxy_backup.json
+*.log
+*.sock
+*.pid
+
+# macOS & editor files
+.DS_Store
+._*
+.vscode/
+.idea/
+*.swp
+*~

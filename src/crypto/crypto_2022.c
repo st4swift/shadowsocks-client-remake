@@ -1,6 +1,7 @@
 #include "crypto/crypto_2022.h"
 #include "blake3.h"
 
+#include <limits.h>
 #include <sodium.h>
 #include <string.h>
 
@@ -23,12 +24,14 @@ uint16_t ss_crypto_random_range(uint16_t min_val, uint16_t max_val) {
     return (uint16_t)(min_val + randombytes_uniform(span));
 }
 
-static void nonce_increment_le12(uint8_t nonce[SS2022_AEAD_NONCE_LEN]) {
+/* Returns true if the 96-bit little-endian nonce wrapped back to zero (exhausted). */
+static bool nonce_increment_le12(uint8_t nonce[SS2022_AEAD_NONCE_LEN]) {
     for (size_t i = 0; i < SS2022_AEAD_NONCE_LEN; i++) {
         if (++nonce[i] != 0) {
-            break;
+            return false;
         }
     }
+    return true;
 }
 
 void ss2022_derive_session_subkey(const uint8_t *psk,
@@ -127,11 +130,12 @@ int ss2022_build_tcp_eih(const ss_node_t *node,
         uint8_t next_hash[16];
         ss2022_derive_identity_subkey(node->psks[i], node->key_len, req_salt, node->salt_len, id_subkey);
         blake3_hash_oneshot(node->psks[i + 1], node->key_len, next_hash, 16);
-        if (ss2022_aes_ecb_encrypt_block(id_subkey, node->key_len, next_hash, out_eih + i * 16) != 0) {
-            sodium_memzero(id_subkey, sizeof(id_subkey));
+        int rc = ss2022_aes_ecb_encrypt_block(id_subkey, node->key_len, next_hash, out_eih + i * 16);
+        sodium_memzero(id_subkey, sizeof(id_subkey));
+        sodium_memzero(next_hash, sizeof(next_hash));
+        if (rc != 0) {
             return -1;
         }
-        sodium_memzero(id_subkey, sizeof(id_subkey));
     }
     *out_eih_len = (node->psk_count - 1) * 16;
     return 0;
@@ -154,12 +158,14 @@ int ss2022_verify_tcp_eih(const ss_node_t *node,
         uint8_t actual_hash[16];
         ss2022_derive_identity_subkey(node->psks[i], node->key_len, req_salt, node->salt_len, id_subkey);
         blake3_hash_oneshot(node->psks[i + 1], node->key_len, expected_hash, 16);
-        if (ss2022_aes_ecb_decrypt_block(id_subkey, node->key_len, eih_bytes + i * 16, actual_hash) != 0 ||
-            sodium_memcmp(expected_hash, actual_hash, 16) != 0) {
-            sodium_memzero(id_subkey, sizeof(id_subkey));
+        bool ok = (ss2022_aes_ecb_decrypt_block(id_subkey, node->key_len, eih_bytes + i * 16, actual_hash) == 0 &&
+                   sodium_memcmp(expected_hash, actual_hash, 16) == 0);
+        sodium_memzero(id_subkey, sizeof(id_subkey));
+        sodium_memzero(expected_hash, sizeof(expected_hash));
+        sodium_memzero(actual_hash, sizeof(actual_hash));
+        if (!ok) {
             return -1;
         }
-        sodium_memzero(id_subkey, sizeof(id_subkey));
     }
     return 0;
 }
@@ -181,7 +187,9 @@ int ss2022_build_udp_eih(const ss_node_t *node,
         for (size_t b = 0; b < 16; b++) {
             next_hash[b] ^= sep_hdr_plain[b];
         }
-        if (ss2022_aes_ecb_encrypt_block(node->psks[i], node->key_len, next_hash, out_eih + i * 16) != 0) {
+        int rc = ss2022_aes_ecb_encrypt_block(node->psks[i], node->key_len, next_hash, out_eih + i * 16);
+        sodium_memzero(next_hash, sizeof(next_hash));
+        if (rc != 0) {
             return -1;
         }
     }
@@ -204,13 +212,16 @@ int ss2022_verify_udp_eih(const ss_node_t *node,
         uint8_t expected_hash[16];
         uint8_t plain[16];
         blake3_hash_oneshot(node->psks[i + 1], node->key_len, expected_hash, 16);
-        if (ss2022_aes_ecb_decrypt_block(node->psks[i], node->key_len, eih_bytes + i * 16, plain) != 0) {
-            return -1;
+        bool ok = false;
+        if (ss2022_aes_ecb_decrypt_block(node->psks[i], node->key_len, eih_bytes + i * 16, plain) == 0) {
+            for (size_t b = 0; b < 16; b++) {
+                plain[b] ^= sep_hdr_plain[b];
+            }
+            ok = (sodium_memcmp(expected_hash, plain, 16) == 0);
         }
-        for (size_t b = 0; b < 16; b++) {
-            plain[b] ^= sep_hdr_plain[b];
-        }
-        if (sodium_memcmp(expected_hash, plain, 16) != 0) {
+        sodium_memzero(expected_hash, sizeof(expected_hash));
+        sodium_memzero(plain, sizeof(plain));
+        if (!ok) {
             return -1;
         }
     }
@@ -271,6 +282,7 @@ void ss_aead_ctx_free(ss_aead_ctx_t *ctx) {
         EVP_CIPHER_CTX_free(ctx->evp);
         ctx->evp = NULL;
     }
+    ctx->exhausted = true;
     sodium_memzero(ctx->key, sizeof(ctx->key));
     sodium_memzero(ctx->nonce, sizeof(ctx->nonce));
 }
@@ -279,7 +291,7 @@ int ss_aead_encrypt_next(ss_aead_ctx_t *ctx,
                          const uint8_t *plaintext,
                          size_t plain_len,
                          uint8_t *out_cipher_and_tag) {
-    if (!ctx || !ctx->is_encrypt || !out_cipher_and_tag) {
+    if (!ctx || !ctx->is_encrypt || ctx->exhausted || !out_cipher_and_tag) {
         return -1;
     }
     if (ctx->cipher == SS_CIPHER_2022_BLAKE3_CHACHA20_POLY1305) {
@@ -295,10 +307,15 @@ int ss_aead_encrypt_next(ss_aead_ctx_t *ctx,
                                                       ctx->key) != 0) {
             return -1;
         }
-        nonce_increment_le12(ctx->nonce);
+        if (nonce_increment_le12(ctx->nonce)) {
+            ctx->exhausted = true;
+        }
         return 0;
     }
 
+    if (plain_len > (size_t)INT_MAX) {
+        return -1;
+    }
     int outlen = 0, finallen = 0;
     if (EVP_EncryptInit_ex(ctx->evp, NULL, NULL, NULL, ctx->nonce) != 1) {
         return -1;
@@ -317,7 +334,9 @@ int ss_aead_encrypt_next(ss_aead_ctx_t *ctx,
                             out_cipher_and_tag + plain_len) != 1) {
         return -1;
     }
-    nonce_increment_le12(ctx->nonce);
+    if (nonce_increment_le12(ctx->nonce)) {
+        ctx->exhausted = true;
+    }
     return 0;
 }
 
@@ -325,7 +344,7 @@ int ss_aead_decrypt_next(ss_aead_ctx_t *ctx,
                          const uint8_t *cipher_and_tag,
                          size_t cipher_and_tag_len,
                          uint8_t *out_plaintext) {
-    if (!ctx || ctx->is_encrypt || !cipher_and_tag || cipher_and_tag_len < SS2022_AEAD_TAG_LEN) {
+    if (!ctx || ctx->is_encrypt || ctx->exhausted || !cipher_and_tag || cipher_and_tag_len < SS2022_AEAD_TAG_LEN) {
         return -1;
     }
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
@@ -343,10 +362,15 @@ int ss_aead_decrypt_next(ss_aead_ctx_t *ctx,
                                                       ctx->key) != 0) {
             return -1;
         }
-        nonce_increment_le12(ctx->nonce);
+        if (nonce_increment_le12(ctx->nonce)) {
+            ctx->exhausted = true;
+        }
         return 0;
     }
 
+    if (plain_len > (size_t)INT_MAX) {
+        return -1;
+    }
     int outlen = 0, finallen = 0;
     if (EVP_DecryptInit_ex(ctx->evp, NULL, NULL, NULL, ctx->nonce) != 1) {
         return -1;
@@ -364,7 +388,9 @@ int ss_aead_decrypt_next(ss_aead_ctx_t *ctx,
     if (EVP_DecryptFinal_ex(ctx->evp, out_plaintext + outlen, &finallen) != 1) {
         return -1;
     }
-    nonce_increment_le12(ctx->nonce);
+    if (nonce_increment_le12(ctx->nonce)) {
+        ctx->exhausted = true;
+    }
     return 0;
 }
 
@@ -392,7 +418,7 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher,
                                                          key);
     }
 
-    if (nonce_len != SS2022_AEAD_NONCE_LEN) {
+    if (nonce_len != SS2022_AEAD_NONCE_LEN || plain_len > (size_t)INT_MAX) {
         return -1;
     }
     const EVP_CIPHER *evp_cipher = (cipher == SS_CIPHER_2022_BLAKE3_AES_128_GCM) ? EVP_aes_128_gcm() :
@@ -451,6 +477,9 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher,
         return -1;
     }
     size_t plain_len = cipher_and_tag_len - SS2022_AEAD_TAG_LEN;
+    if (plain_len > (size_t)INT_MAX) {
+        return -1;
+    }
     uint8_t tag_copy[SS2022_AEAD_TAG_LEN];
     memcpy(tag_copy, cipher_and_tag + plain_len, SS2022_AEAD_TAG_LEN);
 

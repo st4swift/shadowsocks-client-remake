@@ -2,33 +2,33 @@ build/src/protocol/ss2022_udp.o: \
   /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/SDKSettings.json \
   src/protocol/ss2022_udp.c src/protocol/ss2022_udp.h \
   src/crypto/crypto_2022.h src/config/config.h include/ss2022.h \
-  /opt/homebrew/opt/openssl/include/openssl/evp.h \
-  /opt/homebrew/opt/openssl/include/openssl/macros.h \
-  /opt/homebrew/opt/openssl/include/openssl/configuration.h \
-  /opt/homebrew/opt/openssl/include/openssl/opensslv.h \
-  /opt/homebrew/opt/openssl/include/openssl/opensslconf.h \
-  /opt/homebrew/opt/openssl/include/openssl/types.h \
-  /opt/homebrew/opt/openssl/include/openssl/e_os2.h \
-  /opt/homebrew/opt/openssl/include/openssl/safestack.h \
-  /opt/homebrew/opt/openssl/include/openssl/stack.h \
-  /opt/homebrew/opt/openssl/include/openssl/core.h \
-  /opt/homebrew/opt/openssl/include/openssl/core_dispatch.h \
-  /opt/homebrew/opt/openssl/include/openssl/indicator.h \
-  /opt/homebrew/opt/openssl/include/openssl/params.h \
-  /opt/homebrew/opt/openssl/include/openssl/bn.h \
-  /opt/homebrew/opt/openssl/include/openssl/crypto.h \
-  /opt/homebrew/opt/openssl/include/openssl/cryptoerr.h \
-  /opt/homebrew/opt/openssl/include/openssl/symhacks.h \
-  /opt/homebrew/opt/openssl/include/openssl/cryptoerr_legacy.h \
-  /opt/homebrew/opt/openssl/include/openssl/bnerr.h \
-  /opt/homebrew/opt/openssl/include/openssl/bio.h \
-  /opt/homebrew/opt/openssl/include/openssl/bioerr.h \
-  /opt/homebrew/opt/openssl/include/openssl/evperr.h \
-  /opt/homebrew/opt/openssl/include/openssl/objects.h \
-  /opt/homebrew/opt/openssl/include/openssl/obj_mac.h \
-  /opt/homebrew/opt/openssl/include/openssl/asn1.h \
-  /opt/homebrew/opt/openssl/include/openssl/asn1err.h \
-  /opt/homebrew/opt/openssl/include/openssl/objectserr.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/evp.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/macros.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/configuration.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/opensslv.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/opensslconf.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/types.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/e_os2.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/safestack.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/stack.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/core.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/core_dispatch.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/indicator.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/params.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/bn.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/crypto.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/cryptoerr.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/symhacks.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/cryptoerr_legacy.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/bnerr.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/bio.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/bioerr.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/evperr.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/objects.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/obj_mac.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/asn1.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/asn1err.h \
+  /opt/homebrew/opt/openssl@4/include/openssl/objectserr.h \
   /opt/homebrew/opt/libsodium/include/sodium.h \
   /opt/homebrew/opt/libsodium/include/sodium/version.h \
   /opt/homebrew/opt/libsodium/include/sodium/export.h \
@@ -68,6 +68,7 @@ build/src/protocol/ss2022_udp.o: \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_kx.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_onetimeauth.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_onetimeauth_poly1305.h \
+  /opt/homebrew/opt/libsodium/include/sodium/crypto_pqsign_mldsa44.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_argon2i.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_argon2id.h \
@@ -99,6 +100,7 @@ build/src/protocol/ss2022_udp.o: \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_stream_xchacha20.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_core_ed25519.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_core_ristretto255.h \
+  /opt/homebrew/opt/libsodium/include/sodium/crypto_pqsign_slhdsa_sha2128s.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_scryptsalsa208sha256.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_scalarmult_ed25519.h \
   /opt/homebrew/opt/libsodium/include/sodium/crypto_scalarmult_ristretto255.h \
@@ -110,33 +112,33 @@ src/protocol/ss2022_udp.h:
 src/crypto/crypto_2022.h:
 src/config/config.h:
 include/ss2022.h:
-/opt/homebrew/opt/openssl/include/openssl/evp.h:
-/opt/homebrew/opt/openssl/include/openssl/macros.h:
-/opt/homebrew/opt/openssl/include/openssl/configuration.h:
-/opt/homebrew/opt/openssl/include/openssl/opensslv.h:
-/opt/homebrew/opt/openssl/include/openssl/opensslconf.h:
-/opt/homebrew/opt/openssl/include/openssl/types.h:
-/opt/homebrew/opt/openssl/include/openssl/e_os2.h:
-/opt/homebrew/opt/openssl/include/openssl/safestack.h:
-/opt/homebrew/opt/openssl/include/openssl/stack.h:
-/opt/homebrew/opt/openssl/include/openssl/core.h:
-/opt/homebrew/opt/openssl/include/openssl/core_dispatch.h:
-/opt/homebrew/opt/openssl/include/openssl/indicator.h:
-/opt/homebrew/opt/openssl/include/openssl/params.h:
-/opt/homebrew/opt/openssl/include/openssl/bn.h:
-/opt/homebrew/opt/openssl/include/openssl/crypto.h:
-/opt/homebrew/opt/openssl/include/openssl/cryptoerr.h:
-/opt/homebrew/opt/openssl/include/openssl/symhacks.h:
-/opt/homebrew/opt/openssl/include/openssl/cryptoerr_legacy.h:
-/opt/homebrew/opt/openssl/include/openssl/bnerr.h:
-/opt/homebrew/opt/openssl/include/openssl/bio.h:
-/opt/homebrew/opt/openssl/include/openssl/bioerr.h:
-/opt/homebrew/opt/openssl/include/openssl/evperr.h:
-/opt/homebrew/opt/openssl/include/openssl/objects.h:
-/opt/homebrew/opt/openssl/include/openssl/obj_mac.h:
-/opt/homebrew/opt/openssl/include/openssl/asn1.h:
-/opt/homebrew/opt/openssl/include/openssl/asn1err.h:
-/opt/homebrew/opt/openssl/include/openssl/objectserr.h:
+/opt/homebrew/opt/openssl@4/include/openssl/evp.h:
+/opt/homebrew/opt/openssl@4/include/openssl/macros.h:
+/opt/homebrew/opt/openssl@4/include/openssl/configuration.h:
+/opt/homebrew/opt/openssl@4/include/openssl/opensslv.h:
+/opt/homebrew/opt/openssl@4/include/openssl/opensslconf.h:
+/opt/homebrew/opt/openssl@4/include/openssl/types.h:
+/opt/homebrew/opt/openssl@4/include/openssl/e_os2.h:
+/opt/homebrew/opt/openssl@4/include/openssl/safestack.h:
+/opt/homebrew/opt/openssl@4/include/openssl/stack.h:
+/opt/homebrew/opt/openssl@4/include/openssl/core.h:
+/opt/homebrew/opt/openssl@4/include/openssl/core_dispatch.h:
+/opt/homebrew/opt/openssl@4/include/openssl/indicator.h:
+/opt/homebrew/opt/openssl@4/include/openssl/params.h:
+/opt/homebrew/opt/openssl@4/include/openssl/bn.h:
+/opt/homebrew/opt/openssl@4/include/openssl/crypto.h:
+/opt/homebrew/opt/openssl@4/include/openssl/cryptoerr.h:
+/opt/homebrew/opt/openssl@4/include/openssl/symhacks.h:
+/opt/homebrew/opt/openssl@4/include/openssl/cryptoerr_legacy.h:
+/opt/homebrew/opt/openssl@4/include/openssl/bnerr.h:
+/opt/homebrew/opt/openssl@4/include/openssl/bio.h:
+/opt/homebrew/opt/openssl@4/include/openssl/bioerr.h:
+/opt/homebrew/opt/openssl@4/include/openssl/evperr.h:
+/opt/homebrew/opt/openssl@4/include/openssl/objects.h:
+/opt/homebrew/opt/openssl@4/include/openssl/obj_mac.h:
+/opt/homebrew/opt/openssl@4/include/openssl/asn1.h:
+/opt/homebrew/opt/openssl@4/include/openssl/asn1err.h:
+/opt/homebrew/opt/openssl@4/include/openssl/objectserr.h:
 /opt/homebrew/opt/libsodium/include/sodium.h:
 /opt/homebrew/opt/libsodium/include/sodium/version.h:
 /opt/homebrew/opt/libsodium/include/sodium/export.h:
@@ -176,6 +178,7 @@ include/ss2022.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_kx.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_onetimeauth.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_onetimeauth_poly1305.h:
+/opt/homebrew/opt/libsodium/include/sodium/crypto_pqsign_mldsa44.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_argon2i.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_argon2id.h:
@@ -207,6 +210,7 @@ include/ss2022.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_stream_xchacha20.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_core_ed25519.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_core_ristretto255.h:
+/opt/homebrew/opt/libsodium/include/sodium/crypto_pqsign_slhdsa_sha2128s.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_pwhash_scryptsalsa208sha256.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_scalarmult_ed25519.h:
 /opt/homebrew/opt/libsodium/include/sodium/crypto_scalarmult_ristretto255.h:

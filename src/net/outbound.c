@@ -78,8 +78,20 @@ struct ss_upstream_tcp {
     void *cb_arg;
 };
 
+#define SS_UDP_PENDING_PROXY_MAX  16
+#define SS_UDP_PENDING_DIRECT_MAX 8
+
+typedef struct {
+    ss_addr_t target;
+    uint8_t *payload;
+    size_t len;
+} udp_pending_pkt_t;
+
 struct ss_upstream_udp {
     ss_app_ctx_t *app;
+    bool closing;
+    int in_callback;
+
     int proxy_fd;
     ss_io_t proxy_io;
     struct sockaddr_storage proxy_peer;
@@ -87,10 +99,23 @@ struct ss_upstream_udp {
     bool has_proxy_peer;
     ss2022_udp_session_t ss_udp;
 
+    int proxy_dns_pipe_rd;
+    ss_io_t proxy_dns_io;
+    async_dns_job_t *proxy_dns_job;
+    udp_pending_pkt_t proxy_pending[SS_UDP_PENDING_PROXY_MAX];
+    size_t proxy_pending_count;
+
     int direct_fd4;
     ss_io_t direct_io4;
     int direct_fd6;
     ss_io_t direct_io6;
+
+    int direct_dns_pipe_rd;
+    ss_io_t direct_dns_io;
+    async_dns_job_t *direct_dns_job;
+    char direct_dns_host[SS2022_MAX_DOMAIN_LEN + 1];
+    udp_pending_pkt_t direct_pending[SS_UDP_PENDING_DIRECT_MAX];
+    size_t direct_pending_count;
 
     ss_upstream_udp_pkt_cb on_pkt;
     void *cb_arg;
@@ -433,6 +458,18 @@ static int resolve_host_candidates(const char *host,
     return -1;
 }
 
+#define SS_DNS_POOL_WORKERS   4
+#define SS_DNS_POOL_QUEUE_MAX 128
+
+static pthread_once_t  g_dns_pool_once = PTHREAD_ONCE_INIT;
+static pthread_mutex_t g_dns_pool_mu   = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_dns_pool_cv   = PTHREAD_COND_INITIALIZER;
+static async_dns_job_t *g_dns_pool_q[SS_DNS_POOL_QUEUE_MAX];
+static size_t g_dns_pool_head = 0;
+static size_t g_dns_pool_tail = 0;
+static size_t g_dns_pool_count = 0;
+static bool g_dns_pool_ready = false;
+
 static void async_dns_job_unref(async_dns_job_t *job) {
     if (!job) return;
     pthread_mutex_lock(&job->mu);
@@ -444,29 +481,133 @@ static void async_dns_job_unref(async_dns_job_t *job) {
     }
 }
 
-static void *async_dns_worker(void *arg) {
-    async_dns_job_t *job = (async_dns_job_t *)arg;
-    int n = resolve_host_candidates(job->host, job->port,
-                                    job->phys_ifindex, job->dns_direct,
-                                    job->candidates, job->candidate_lens,
-                                    SS_MAX_ADDR_CANDIDATES);
-    pthread_mutex_lock(&job->mu);
-    job->ncand = n;
-    int wfd = job->notify_wr;
-    job->notify_wr = -1;
-    bool cancelled = job->cancelled;
-    pthread_mutex_unlock(&job->mu);
-
-    if (wfd >= 0) {
-        if (!cancelled) {
-            uint8_t b = 1;
-            ssize_t unused = write(wfd, &b, 1);
-            (void)unused;
+static void *dns_pool_worker(void *arg) {
+    (void)arg;
+    for (;;) {
+        pthread_mutex_lock(&g_dns_pool_mu);
+        while (g_dns_pool_count == 0) {
+            pthread_cond_wait(&g_dns_pool_cv, &g_dns_pool_mu);
         }
-        close(wfd);
+        async_dns_job_t *job = g_dns_pool_q[g_dns_pool_head];
+        g_dns_pool_q[g_dns_pool_head] = NULL;
+        g_dns_pool_head = (g_dns_pool_head + 1) % SS_DNS_POOL_QUEUE_MAX;
+        g_dns_pool_count--;
+        pthread_mutex_unlock(&g_dns_pool_mu);
+
+        pthread_mutex_lock(&job->mu);
+        bool cancelled = job->cancelled;
+        pthread_mutex_unlock(&job->mu);
+
+        int n = -1;
+        if (!cancelled) {
+            n = resolve_host_candidates(job->host, job->port,
+                                        job->phys_ifindex, job->dns_direct,
+                                        job->candidates, job->candidate_lens,
+                                        SS_MAX_ADDR_CANDIDATES);
+        }
+
+        pthread_mutex_lock(&job->mu);
+        job->ncand = n;
+        int wfd = job->notify_wr;
+        job->notify_wr = -1;
+        cancelled = job->cancelled;
+        pthread_mutex_unlock(&job->mu);
+
+        if (wfd >= 0) {
+            if (!cancelled) {
+                uint8_t b = 1;
+                ssize_t unused = write(wfd, &b, 1);
+                (void)unused;
+            }
+            close(wfd);
+        }
+        async_dns_job_unref(job);
     }
-    async_dns_job_unref(job);
     return NULL;
+}
+
+static void dns_pool_init_once(void) {
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    int started = 0;
+    for (int i = 0; i < SS_DNS_POOL_WORKERS; i++) {
+        pthread_t tid;
+        if (pthread_create(&tid, &attr, dns_pool_worker, NULL) == 0) {
+            started++;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    g_dns_pool_ready = (started > 0);
+}
+
+static int dns_pool_enqueue(async_dns_job_t *job) {
+    pthread_once(&g_dns_pool_once, dns_pool_init_once);
+    if (!g_dns_pool_ready) {
+        return -1;
+    }
+    pthread_mutex_lock(&g_dns_pool_mu);
+    if (g_dns_pool_count >= SS_DNS_POOL_QUEUE_MAX) {
+        pthread_mutex_unlock(&g_dns_pool_mu);
+        return -1;
+    }
+    g_dns_pool_q[g_dns_pool_tail] = job;
+    g_dns_pool_tail = (g_dns_pool_tail + 1) % SS_DNS_POOL_QUEUE_MAX;
+    g_dns_pool_count++;
+    pthread_cond_signal(&g_dns_pool_cv);
+    pthread_mutex_unlock(&g_dns_pool_mu);
+    return 0;
+}
+
+static int async_dns_submit(ss_app_ctx_t *app,
+                            const char *host,
+                            uint16_t port,
+                            int *out_pipe_rd,
+                            ss_io_t *io,
+                            ss_io_cb cb,
+                            void *cb_arg,
+                            async_dns_job_t **out_job) {
+    int pfd[2];
+    if (pipe(pfd) != 0) {
+        return -1;
+    }
+    ss_set_cloexec(pfd[0]);
+    ss_set_nonblocking(pfd[0]);
+    ss_set_cloexec(pfd[1]);
+    ss_set_nonblocking(pfd[1]);
+#ifdef F_SETNOSIGPIPE
+    fcntl(pfd[1], F_SETNOSIGPIPE, 1);
+#endif
+
+    async_dns_job_t *job = (async_dns_job_t *)calloc(1, sizeof(*job));
+    if (!job) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    pthread_mutex_init(&job->mu, NULL);
+    job->refcnt = 2;
+    job->notify_wr = pfd[1];
+    job->phys_ifindex = app->phys_ifindex;
+    if (app->cfg && app->cfg->dns_direct[0] != '\0') {
+        snprintf(job->dns_direct, sizeof(job->dns_direct), "%s", app->cfg->dns_direct);
+    }
+    job->ncand = -1;
+    snprintf(job->host, sizeof(job->host), "%s", host);
+    job->port = port;
+
+    if (dns_pool_enqueue(job) != 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        pthread_mutex_destroy(&job->mu);
+        free(job);
+        return -1;
+    }
+
+    *out_pipe_rd = pfd[0];
+    *out_job = job;
+    ss_io_start(app->loop, io, pfd[0], SS_EV_READ, cb, cb_arg);
+    return 0;
 }
 
 static void upstream_tcp_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events);
@@ -492,6 +633,7 @@ static void upstream_tcp_dns_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     if (!up || up->closing) {
         return;
     }
+    up->in_callback++;
     ss_timer_stop(up->app->loop, &up->timer);
     if (up->dns_pipe_rd >= 0) {
         ss_io_stop(up->app->loop, &up->dns_io);
@@ -502,7 +644,7 @@ static void upstream_tcp_dns_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     up->dns_job = NULL;
     if (!job) {
         upstream_tcp_fail_or_close(up);
-        return;
+        goto done;
     }
 
     pthread_mutex_lock(&job->mu);
@@ -520,62 +662,26 @@ static void upstream_tcp_dns_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
         ss_addr_format(&up->target, tstr, sizeof(tstr));
         LOG_WARN("Async DNS resolution failed for TCP -> %s", tstr);
         upstream_tcp_fail_or_close(up);
-        return;
+        goto done;
     }
     up->candidate_count = (size_t)ncand;
     up->candidate_idx = 0;
     if (upstream_tcp_try_next_candidate(up) != 0) {
         upstream_tcp_fail_or_close(up);
     }
+
+done:
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
+    }
 }
 
 static int upstream_tcp_start_async_dns(ss_upstream_tcp_t *up, const char *host, uint16_t port) {
-    int pfd[2];
-    if (pipe(pfd) != 0) {
+    if (async_dns_submit(up->app, host, port, &up->dns_pipe_rd, &up->dns_io,
+                         upstream_tcp_dns_cb, up, &up->dns_job) != 0) {
         return -1;
     }
-    ss_set_cloexec(pfd[0]);
-    ss_set_nonblocking(pfd[0]);
-    ss_set_cloexec(pfd[1]);
-    ss_set_nonblocking(pfd[1]);
-#ifdef F_SETNOSIGPIPE
-    fcntl(pfd[1], F_SETNOSIGPIPE, 1);
-#endif
-
-    async_dns_job_t *job = (async_dns_job_t *)calloc(1, sizeof(*job));
-    if (!job) {
-        close(pfd[0]);
-        close(pfd[1]);
-        return -1;
-    }
-    pthread_mutex_init(&job->mu, NULL);
-    job->refcnt = 2;
-    job->notify_wr = pfd[1];
-    job->phys_ifindex = up->app->phys_ifindex;
-    if (up->app->cfg && up->app->cfg->dns_direct[0] != '\0') {
-        snprintf(job->dns_direct, sizeof(job->dns_direct), "%s", up->app->cfg->dns_direct);
-    }
-    job->ncand = -1;
-    snprintf(job->host, sizeof(job->host), "%s", host);
-    job->port = port;
-
-    pthread_attr_t attr;
-    pthread_attr_init(&attr);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    pthread_t tid;
-    int rc = pthread_create(&tid, &attr, async_dns_worker, job);
-    pthread_attr_destroy(&attr);
-    if (rc != 0) {
-        close(pfd[0]);
-        close(pfd[1]);
-        pthread_mutex_destroy(&job->mu);
-        free(job);
-        return -1;
-    }
-
-    up->dns_pipe_rd = pfd[0];
-    up->dns_job = job;
-    ss_io_start(up->app->loop, &up->dns_io, up->dns_pipe_rd, SS_EV_READ, upstream_tcp_dns_cb, up);
     ss_timer_start(up->app->loop, &up->timer, 6000, false, upstream_tcp_timeout_cb, up);
     return 0;
 }
@@ -583,15 +689,16 @@ static int upstream_tcp_start_async_dns(ss_upstream_tcp_t *up, const char *host,
 static void upstream_tcp_timeout_cb(ss_loop_t *loop, ss_timer_t *t) {
     (void)loop;
     ss_upstream_tcp_t *up = (ss_upstream_tcp_t *)t->arg;
-    if (!up || up->connected) {
+    if (!up || up->closing || up->connected) {
         return;
     }
+    up->in_callback++;
     if (up->dns_job != NULL) {
         char tstr[320];
         ss_addr_format(&up->target, tstr, sizeof(tstr));
         LOG_WARN("Async DNS timeout for TCP -> %s (phys_if=%u)", tstr, up->app->phys_ifindex);
         upstream_tcp_fail_or_close(up);
-        return;
+        goto done;
     }
     /* Connect attempt timed out; try next IPv6/IPv4 candidate if available */
     if (up->fd >= 0) {
@@ -604,6 +711,12 @@ static void upstream_tcp_timeout_cb(ss_loop_t *loop, ss_timer_t *t) {
         ss_addr_format(&up->target, tstr, sizeof(tstr));
         LOG_WARN("Upstream TCP connect timeout for %s (phys_if=%u)", tstr, up->app->phys_ifindex);
         upstream_tcp_fail_or_close(up);
+    }
+
+done:
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
     }
 }
 
@@ -785,15 +898,20 @@ static void upstream_tcp_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     }
 
     if (events & (SS_EV_READ | SS_EV_EOF | SS_EV_ERROR)) {
-        uint8_t rbuf[32768];
         bool saw_eof = false;
-        while (!up->read_paused && !up->closing) {
-            ssize_t n = recv(up->fd, rbuf, sizeof(rbuf), 0);
-            if (n > 0) {
-                up->app->bytes_rx += (uint64_t)n;
-                if (up->action == SS_ACTION_PROXY) {
-                    if (ss_buf_append(&up->wire_rx, rbuf, (size_t)n) != 0 ||
-                        ss2022_tcp_decrypt_feed(&up->ss_stream, &up->wire_rx, &up->plain_rx) != 0) {
+        if (up->action == SS_ACTION_PROXY) {
+            /* Zero-copy read directly into wire_rx to eliminate intermediate 32 KiB stack buffer + memcpy */
+            const size_t read_chunk = 32768;
+            while (!up->read_paused && !up->closing) {
+                if (ss_buf_ensure(&up->wire_rx, read_chunk) != 0) {
+                    upstream_tcp_fail_or_close(up);
+                    goto done;
+                }
+                ssize_t n = recv(up->fd, up->wire_rx.data + up->wire_rx.len, read_chunk, 0);
+                if (n > 0) {
+                    up->wire_rx.len += (size_t)n;
+                    up->app->bytes_rx += (uint64_t)n;
+                    if (ss2022_tcp_decrypt_feed(&up->ss_stream, &up->wire_rx, &up->plain_rx) != 0) {
                         upstream_tcp_fail_or_close(up);
                         goto done;
                     }
@@ -802,22 +920,39 @@ static void upstream_tcp_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
                         if (up->closing) goto done;
                         ss_buf_reset(&up->plain_rx);
                     }
+                } else if (n == 0) {
+                    saw_eof = true;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
                 } else {
+                    upstream_tcp_fail_or_close(up);
+                    goto done;
+                }
+            }
+        } else {
+            uint8_t rbuf[32768];
+            while (!up->read_paused && !up->closing) {
+                ssize_t n = recv(up->fd, rbuf, sizeof(rbuf), 0);
+                if (n > 0) {
+                    up->app->bytes_rx += (uint64_t)n;
                     if (up->on_data) {
                         up->on_data(up, rbuf, (size_t)n, up->cb_arg);
                         if (up->closing) goto done;
                     }
+                } else if (n == 0) {
+                    saw_eof = true;
+                    break;
+                } else if (errno == EINTR) {
+                    continue;
+                } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                    break;
+                } else {
+                    upstream_tcp_fail_or_close(up);
+                    goto done;
                 }
-            } else if (n == 0) {
-                saw_eof = true;
-                break;
-            } else if (errno == EINTR) {
-                continue;
-            } else if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                break;
-            } else {
-                upstream_tcp_fail_or_close(up);
-                goto done;
             }
         }
         if (saw_eof && !up->closing) {
@@ -881,12 +1016,18 @@ ss_upstream_tcp_t *ss_upstream_tcp_open(ss_app_ctx_t *app,
     up->on_close = on_close;
     up->cb_arg = cb_arg;
 
-    ss_buf_init(&up->pending_plain_tx, initial_len > 0 ? initial_len : 1024);
-    ss_buf_init(&up->wire_tx, 8192);
-    ss_buf_init(&up->wire_rx, 8192);
-    ss_buf_init(&up->plain_rx, 8192);
+    if (ss_buf_init(&up->pending_plain_tx, initial_len > 0 ? initial_len : 1024) != 0 ||
+        ss_buf_init(&up->wire_tx, 8192) != 0 ||
+        ss_buf_init(&up->wire_rx, 8192) != 0 ||
+        ss_buf_init(&up->plain_rx, 8192) != 0) {
+        ss_upstream_tcp_close(up);
+        return NULL;
+    }
     if (initial_len > 0 && initial_payload) {
-        ss_buf_append(&up->pending_plain_tx, initial_payload, initial_len);
+        if (ss_buf_append(&up->pending_plain_tx, initial_payload, initial_len) != 0) {
+            ss_upstream_tcp_close(up);
+            return NULL;
+        }
     }
 
     int ncand = 0;
@@ -1042,13 +1183,42 @@ void ss_upstream_tcp_close(ss_upstream_tcp_t *up) {
 
 /* ---------------- UDP Upstream ---------------- */
 
+static void udp_pending_clear(udp_pending_pkt_t *pkts, size_t *count) {
+    for (size_t i = 0; i < *count; i++) {
+        free(pkts[i].payload);
+        pkts[i].payload = NULL;
+        pkts[i].len = 0;
+    }
+    *count = 0;
+}
+
+static int udp_pending_push(udp_pending_pkt_t *pkts, size_t *count, size_t max_pkts,
+                            const ss_addr_t *target, const uint8_t *payload, size_t payload_len) {
+    if (*count >= max_pkts || payload_len > 65535) {
+        return -1;
+    }
+    uint8_t *copy = NULL;
+    if (payload_len > 0) {
+        copy = (uint8_t *)malloc(payload_len);
+        if (!copy) return -1;
+        memcpy(copy, payload, payload_len);
+    }
+    pkts[*count].target = *target;
+    pkts[*count].payload = copy;
+    pkts[*count].len = payload_len;
+    (*count)++;
+    return 0;
+}
+
 static void upstream_udp_proxy_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     (void)loop;
     if (!(events & SS_EV_READ)) return;
     ss_upstream_udp_t *up = (ss_upstream_udp_t *)w->arg;
+    if (!up || up->closing || up->proxy_fd < 0) return;
+    up->in_callback++;
     static _Thread_local uint8_t wire[65536];
     static _Thread_local uint8_t plain[65536];
-    while (1) {
+    while (!up->closing && up->proxy_fd >= 0) {
         ssize_t n = recv(up->proxy_fd, wire, sizeof(wire), 0);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
@@ -1061,17 +1231,24 @@ static void upstream_udp_proxy_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t event
             up->on_pkt(up, &src, plain, (size_t)plen, up->cb_arg);
         }
     }
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
+    }
 }
 
 static void upstream_udp_direct_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
     (void)loop;
     if (!(events & SS_EV_READ)) return;
     ss_upstream_udp_t *up = (ss_upstream_udp_t *)w->arg;
+    if (!up || up->closing) return;
+    up->in_callback++;
     static _Thread_local uint8_t buf[65536];
-    while (1) {
+    int fd = w->fd;
+    while (!up->closing) {
         struct sockaddr_storage from;
         socklen_t flen = sizeof(from);
-        ssize_t n = recvfrom(w->fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
+        ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr *)&from, &flen);
         if (n <= 0) {
             if (n < 0 && errno == EINTR) continue;
             break;
@@ -1081,6 +1258,158 @@ static void upstream_udp_direct_io_cb(ss_loop_t *loop, ss_io_t *w, uint32_t even
         if (ss_addr_from_sockaddr(&src, (struct sockaddr *)&from) == 0 && up->on_pkt) {
             up->on_pkt(up, &src, buf, (size_t)n, up->cb_arg);
         }
+    }
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
+    }
+}
+
+static int upstream_udp_send_proxy_now(ss_upstream_udp_t *up,
+                                       const ss_addr_t *target,
+                                       const uint8_t *payload,
+                                       size_t payload_len) {
+    if (up->proxy_fd < 0) return -1;
+    static _Thread_local uint8_t wire[65536];
+    ssize_t wlen = ss2022_udp_pack_client_packet(&up->ss_udp, target, payload, payload_len, wire, sizeof(wire));
+    if (wlen < 0) return -1;
+    ssize_t s = send(up->proxy_fd, wire, (size_t)wlen, 0);
+    if (s > 0) up->app->bytes_tx += (uint64_t)s;
+    return (s == wlen) ? 0 : -1;
+}
+
+static int upstream_udp_send_direct_sa(ss_upstream_udp_t *up,
+                                       const struct sockaddr_storage *dst_ss,
+                                       socklen_t dst_len,
+                                       const uint8_t *payload,
+                                       size_t payload_len) {
+    int *pfd = (dst_ss->ss_family == AF_INET6) ? &up->direct_fd6 : &up->direct_fd4;
+    ss_io_t *pio = (dst_ss->ss_family == AF_INET6) ? &up->direct_io6 : &up->direct_io4;
+    if (*pfd < 0) {
+        int fd = socket(dst_ss->ss_family, SOCK_DGRAM, 0);
+        if (fd < 0) return -1;
+        ss_set_cloexec(fd);
+        ss_set_nonblocking(fd);
+        ss_bind_socket_to_phys_if(fd, (const struct sockaddr *)dst_ss, up->app->phys_ifindex);
+        *pfd = fd;
+        ss_io_start(up->app->loop, pio, fd, SS_EV_READ, upstream_udp_direct_io_cb, up);
+    }
+    ssize_t s = sendto(*pfd, payload, payload_len, 0, (const struct sockaddr *)dst_ss, dst_len);
+    if (s > 0) up->app->bytes_tx += (uint64_t)s;
+    return (s == (ssize_t)payload_len) ? 0 : -1;
+}
+
+static int upstream_udp_connect_proxy_cands(ss_upstream_udp_t *up,
+                                            const struct sockaddr_storage *cands,
+                                            const socklen_t *lens,
+                                            int ncand) {
+    for (int i = 0; i < ncand; i++) {
+        int fd = socket(cands[i].ss_family, SOCK_DGRAM, 0);
+        if (fd < 0) {
+            continue;
+        }
+        ss_set_cloexec(fd);
+        ss_set_nonblocking(fd);
+        ss_bind_socket_to_phys_if(fd, (const struct sockaddr *)&cands[i], up->app->phys_ifindex);
+        if (connect(fd, (const struct sockaddr *)&cands[i], lens[i]) == 0) {
+            up->proxy_peer = cands[i];
+            up->proxy_peer_len = lens[i];
+            up->proxy_fd = fd;
+            up->has_proxy_peer = true;
+            ss_io_start(up->app->loop, &up->proxy_io, fd, SS_EV_READ, upstream_udp_proxy_io_cb, up);
+            return 0;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
+static void upstream_udp_proxy_dns_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
+    (void)loop;
+    (void)events;
+    ss_upstream_udp_t *up = (ss_upstream_udp_t *)w->arg;
+    if (!up || up->closing) return;
+    up->in_callback++;
+
+    if (up->proxy_dns_pipe_rd >= 0) {
+        ss_io_stop(up->app->loop, &up->proxy_dns_io);
+        close(up->proxy_dns_pipe_rd);
+        up->proxy_dns_pipe_rd = -1;
+    }
+    async_dns_job_t *job = up->proxy_dns_job;
+    up->proxy_dns_job = NULL;
+    if (job) {
+        struct sockaddr_storage cands[SS_MAX_ADDR_CANDIDATES];
+        socklen_t lens[SS_MAX_ADDR_CANDIDATES];
+        pthread_mutex_lock(&job->mu);
+        int ncand = job->ncand;
+        if (ncand > 0) {
+            if (ncand > SS_MAX_ADDR_CANDIDATES) ncand = SS_MAX_ADDR_CANDIDATES;
+            memcpy(cands, job->candidates, (size_t)ncand * sizeof(cands[0]));
+            memcpy(lens, job->candidate_lens, (size_t)ncand * sizeof(lens[0]));
+        }
+        pthread_mutex_unlock(&job->mu);
+        async_dns_job_unref(job);
+
+        if (ncand > 0 && upstream_udp_connect_proxy_cands(up, cands, lens, ncand) == 0) {
+            for (size_t i = 0; i < up->proxy_pending_count && !up->closing; i++) {
+                upstream_udp_send_proxy_now(up,
+                                            &up->proxy_pending[i].target,
+                                            up->proxy_pending[i].payload,
+                                            up->proxy_pending[i].len);
+            }
+        }
+    }
+    udp_pending_clear(up->proxy_pending, &up->proxy_pending_count);
+
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
+    }
+}
+
+static void upstream_udp_direct_dns_cb(ss_loop_t *loop, ss_io_t *w, uint32_t events) {
+    (void)loop;
+    (void)events;
+    ss_upstream_udp_t *up = (ss_upstream_udp_t *)w->arg;
+    if (!up || up->closing) return;
+    up->in_callback++;
+
+    if (up->direct_dns_pipe_rd >= 0) {
+        ss_io_stop(up->app->loop, &up->direct_dns_io);
+        close(up->direct_dns_pipe_rd);
+        up->direct_dns_pipe_rd = -1;
+    }
+    async_dns_job_t *job = up->direct_dns_job;
+    up->direct_dns_job = NULL;
+    up->direct_dns_host[0] = '\0';
+    if (job) {
+        struct sockaddr_storage dst_ss;
+        socklen_t dst_len = 0;
+        pthread_mutex_lock(&job->mu);
+        int ncand = job->ncand;
+        if (ncand > 0) {
+            dst_ss = job->candidates[0];
+            dst_len = job->candidate_lens[0];
+        }
+        pthread_mutex_unlock(&job->mu);
+        async_dns_job_unref(job);
+
+        if (ncand > 0) {
+            for (size_t i = 0; i < up->direct_pending_count && !up->closing; i++) {
+                struct sockaddr_storage pkt_dst = dst_ss;
+                sockaddr_set_port(&pkt_dst, up->direct_pending[i].target.port);
+                upstream_udp_send_direct_sa(up, &pkt_dst, dst_len,
+                                            up->direct_pending[i].payload,
+                                            up->direct_pending[i].len);
+            }
+        }
+    }
+    udp_pending_clear(up->direct_pending, &up->direct_pending_count);
+
+    up->in_callback--;
+    if (up->in_callback == 0 && up->closing) {
+        free(up);
     }
 }
 
@@ -1092,8 +1421,10 @@ ss_upstream_udp_t *ss_upstream_udp_open(ss_app_ctx_t *app,
     if (!up) return NULL;
     up->app = app;
     up->proxy_fd = -1;
+    up->proxy_dns_pipe_rd = -1;
     up->direct_fd4 = -1;
     up->direct_fd6 = -1;
+    up->direct_dns_pipe_rd = -1;
     up->on_pkt = on_pkt;
     up->cb_arg = cb_arg;
 
@@ -1101,27 +1432,14 @@ ss_upstream_udp_t *ss_upstream_udp_open(ss_app_ctx_t *app,
     if (node && ss2022_udp_session_init(&up->ss_udp, node) == 0) {
         struct sockaddr_storage cands[SS_MAX_ADDR_CANDIDATES];
         socklen_t lens[SS_MAX_ADDR_CANDIDATES];
-        int ncand = resolve_host_candidates(node->server, node->server_port,
-                                            app->phys_ifindex,
-                                            app->cfg ? app->cfg->dns_direct : NULL,
-                                            cands, lens, SS_MAX_ADDR_CANDIDATES);
-        for (int i = 0; i < ncand; i++) {
-            int fd = socket(cands[i].ss_family, SOCK_DGRAM, 0);
-            if (fd < 0) {
-                continue;
-            }
-            ss_set_cloexec(fd);
-            ss_set_nonblocking(fd);
-            ss_bind_socket_to_phys_if(fd, (struct sockaddr *)&cands[i], app->phys_ifindex);
-            if (connect(fd, (struct sockaddr *)&cands[i], lens[i]) == 0) {
-                up->proxy_peer = cands[i];
-                up->proxy_peer_len = lens[i];
-                up->proxy_fd = fd;
-                up->has_proxy_peer = true;
-                ss_io_start(app->loop, &up->proxy_io, fd, SS_EV_READ, upstream_udp_proxy_io_cb, up);
-                break;
-            }
-            close(fd);
+        int ncand = resolve_host_fast(node->server, node->server_port,
+                                      cands, lens, SS_MAX_ADDR_CANDIDATES);
+        if (ncand > 0) {
+            upstream_udp_connect_proxy_cands(up, cands, lens, ncand);
+        } else if (ncand == 0) {
+            async_dns_submit(app, node->server, node->server_port,
+                             &up->proxy_dns_pipe_rd, &up->proxy_dns_io,
+                             upstream_udp_proxy_dns_cb, up, &up->proxy_dns_job);
         }
     }
     return up;
@@ -1131,7 +1449,7 @@ int ss_upstream_udp_send(ss_upstream_udp_t *up,
                          const ss_addr_t *raw_target,
                          const uint8_t *payload,
                          size_t payload_len) {
-    if (!up || !raw_target) return -1;
+    if (!up || up->closing || !raw_target) return -1;
     ss_addr_t target;
     resolve_fakeip_if_needed(up->app, raw_target, &target);
 
@@ -1150,13 +1468,14 @@ int ss_upstream_udp_send(ss_upstream_udp_t *up,
     }
 
     if (act == SS_ACTION_PROXY) {
-        if (up->proxy_fd < 0) return -1;
-        static _Thread_local uint8_t wire[65536];
-        ssize_t wlen = ss2022_udp_pack_client_packet(&up->ss_udp, &target, payload, payload_len, wire, sizeof(wire));
-        if (wlen < 0) return -1;
-        ssize_t s = send(up->proxy_fd, wire, (size_t)wlen, 0);
-        if (s > 0) up->app->bytes_tx += (uint64_t)s;
-        return (s == wlen) ? 0 : -1;
+        if (up->proxy_fd >= 0) {
+            return upstream_udp_send_proxy_now(up, &target, payload, payload_len);
+        }
+        if (up->proxy_dns_job != NULL) {
+            return udp_pending_push(up->proxy_pending, &up->proxy_pending_count,
+                                    SS_UDP_PENDING_PROXY_MAX, &target, payload, payload_len);
+        }
+        return -1;
     }
 
     /* Direct UDP */
@@ -1165,48 +1484,92 @@ int ss_upstream_udp_send(ss_upstream_udp_t *up,
     if (target.atyp == SS_ATYP_DOMAIN) {
         struct sockaddr_storage cands[1];
         socklen_t lens[1];
-        if (resolve_host_candidates(target.u.domain, target.port,
-                                    up->app->phys_ifindex,
-                                    up->app->cfg ? up->app->cfg->dns_direct : NULL,
-                                    cands, lens, 1) <= 0) {
+        int ncand = resolve_host_fast(target.u.domain, target.port, cands, lens, 1);
+        if (ncand > 0) {
+            dst_ss = cands[0];
+            dst_len = lens[0];
+        } else if (ncand == 0) {
+            if (up->direct_dns_job != NULL) {
+                if (strcasecmp(up->direct_dns_host, target.u.domain) == 0) {
+                    return udp_pending_push(up->direct_pending, &up->direct_pending_count,
+                                            SS_UDP_PENDING_DIRECT_MAX, &target, payload, payload_len);
+                }
+                return -1;
+            }
+            if (udp_pending_push(up->direct_pending, &up->direct_pending_count,
+                                 SS_UDP_PENDING_DIRECT_MAX, &target, payload, payload_len) != 0) {
+                return -1;
+            }
+            snprintf(up->direct_dns_host, sizeof(up->direct_dns_host), "%s", target.u.domain);
+            if (async_dns_submit(up->app, target.u.domain, target.port,
+                                 &up->direct_dns_pipe_rd, &up->direct_dns_io,
+                                 upstream_udp_direct_dns_cb, up, &up->direct_dns_job) != 0) {
+                up->direct_dns_host[0] = '\0';
+                udp_pending_clear(up->direct_pending, &up->direct_pending_count);
+                return -1;
+            }
+            return 0;
+        } else {
             return -1;
         }
-        dst_ss = cands[0];
-        dst_len = lens[0];
     } else if (ss_addr_to_sockaddr(&target, &dst_ss, &dst_len) != 0) {
         return -1;
     }
 
-    int *pfd = (dst_ss.ss_family == AF_INET6) ? &up->direct_fd6 : &up->direct_fd4;
-    ss_io_t *pio = (dst_ss.ss_family == AF_INET6) ? &up->direct_io6 : &up->direct_io4;
-    if (*pfd < 0) {
-        int fd = socket(dst_ss.ss_family, SOCK_DGRAM, 0);
-        if (fd < 0) return -1;
-        ss_set_cloexec(fd);
-        ss_set_nonblocking(fd);
-        ss_bind_socket_to_phys_if(fd, (struct sockaddr *)&dst_ss, up->app->phys_ifindex);
-        *pfd = fd;
-        ss_io_start(up->app->loop, pio, fd, SS_EV_READ, upstream_udp_direct_io_cb, up);
-    }
-    ssize_t s = sendto(*pfd, payload, payload_len, 0, (struct sockaddr *)&dst_ss, dst_len);
-    if (s > 0) up->app->bytes_tx += (uint64_t)s;
-    return (s == (ssize_t)payload_len) ? 0 : -1;
+    return upstream_udp_send_direct_sa(up, &dst_ss, dst_len, payload, payload_len);
 }
 
 void ss_upstream_udp_close(ss_upstream_udp_t *up) {
-    if (!up) return;
+    if (!up || up->closing) return;
+    up->closing = true;
+    up->on_pkt = NULL;
+
+    if (up->proxy_dns_pipe_rd >= 0) {
+        ss_io_stop(up->app->loop, &up->proxy_dns_io);
+        close(up->proxy_dns_pipe_rd);
+        up->proxy_dns_pipe_rd = -1;
+    }
+    if (up->proxy_dns_job) {
+        async_dns_job_t *job = up->proxy_dns_job;
+        up->proxy_dns_job = NULL;
+        pthread_mutex_lock(&job->mu);
+        job->cancelled = true;
+        pthread_mutex_unlock(&job->mu);
+        async_dns_job_unref(job);
+    }
+    if (up->direct_dns_pipe_rd >= 0) {
+        ss_io_stop(up->app->loop, &up->direct_dns_io);
+        close(up->direct_dns_pipe_rd);
+        up->direct_dns_pipe_rd = -1;
+    }
+    if (up->direct_dns_job) {
+        async_dns_job_t *job = up->direct_dns_job;
+        up->direct_dns_job = NULL;
+        pthread_mutex_lock(&job->mu);
+        job->cancelled = true;
+        pthread_mutex_unlock(&job->mu);
+        async_dns_job_unref(job);
+    }
+    udp_pending_clear(up->proxy_pending, &up->proxy_pending_count);
+    udp_pending_clear(up->direct_pending, &up->direct_pending_count);
+
     if (up->proxy_fd >= 0) {
         ss_io_stop(up->app->loop, &up->proxy_io);
         close(up->proxy_fd);
+        up->proxy_fd = -1;
     }
     if (up->direct_fd4 >= 0) {
         ss_io_stop(up->app->loop, &up->direct_io4);
         close(up->direct_fd4);
+        up->direct_fd4 = -1;
     }
     if (up->direct_fd6 >= 0) {
         ss_io_stop(up->app->loop, &up->direct_io6);
         close(up->direct_fd6);
+        up->direct_fd6 = -1;
     }
     ss2022_udp_session_free(&up->ss_udp);
-    free(up);
+    if (up->in_callback == 0) {
+        free(up);
+    }
 }

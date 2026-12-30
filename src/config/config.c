@@ -2,12 +2,53 @@
 
 #include <errno.h>
 #include <json-c/json.h>
+#include <pwd.h>
+#include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+static bool resolve_effective_user_home(char *out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+
+    if (geteuid() == 0) {
+        const char *sudo_user = getenv("SUDO_USER");
+        if (sudo_user && sudo_user[0] != '\0' && strcmp(sudo_user, "root") != 0) {
+            struct passwd *pw = getpwnam(sudo_user);
+            if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+                snprintf(out, cap, "%s", pw->pw_dir);
+                return true;
+            }
+        }
+        const char *sudo_uid = getenv("SUDO_UID");
+        if (sudo_uid && sudo_uid[0] != '\0') {
+            long uid = strtol(sudo_uid, NULL, 10);
+            if (uid > 0) {
+                struct passwd *pw = getpwuid((uid_t)uid);
+                if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+                    snprintf(out, cap, "%s", pw->pw_dir);
+                    return true;
+                }
+            }
+        }
+    }
+
+    const char *home = getenv("HOME");
+    if (home && home[0] != '\0') {
+        snprintf(out, cap, "%s", home);
+        return true;
+    }
+    struct passwd *pw = getpwuid(getuid());
+    if (pw && pw->pw_dir && pw->pw_dir[0] != '\0') {
+        snprintf(out, cap, "%s", pw->pw_dir);
+        return true;
+    }
+    return false;
+}
 
 ss_cipher_type_t ss_cipher_from_name(const char *name, size_t *key_len, size_t *salt_len) {
     if (!name) {
@@ -92,8 +133,8 @@ void ss_config_init_defaults(ss_config_t *cfg) {
     if (env_state && env_state[0] != '\0') {
         snprintf(cfg->state_dir, sizeof(cfg->state_dir), "%s", env_state);
     } else {
-        const char *home = getenv("HOME");
-        if (home && home[0] != '\0') {
+        char home[480];
+        if (resolve_effective_user_home(home, sizeof(home))) {
             snprintf(cfg->state_dir, sizeof(cfg->state_dir), "%s/.ss2022", home);
         } else {
             snprintf(cfg->state_dir, sizeof(cfg->state_dir), "/tmp/ss2022-%u", (unsigned)getuid());
@@ -137,11 +178,14 @@ int ss_node_validate_and_parse_keys(ss_node_t *node, char *err, size_t err_len) 
     while (tok) {
         if (node->psk_count >= SS2022_MAX_PSK_CHAIN) {
             if (err) snprintf(err, err_len, "too many chained PSKs (max %d)", SS2022_MAX_PSK_CHAIN);
+            sodium_memzero(copy, sizeof(copy));
             return -1;
         }
         uint8_t decoded[64];
         int dlen = ss_base64_decode(tok, strlen(tok), decoded, sizeof(decoded));
         if (dlen != (int)node->key_len) {
+            sodium_memzero(decoded, sizeof(decoded));
+            sodium_memzero(copy, sizeof(copy));
             if (err) {
                 snprintf(err, err_len,
                          "invalid PSK #%zu length for %s: expected %zu bytes, got %d bytes",
@@ -150,9 +194,11 @@ int ss_node_validate_and_parse_keys(ss_node_t *node, char *err, size_t err_len) 
             return -1;
         }
         memcpy(node->psks[node->psk_count], decoded, node->key_len);
+        sodium_memzero(decoded, sizeof(decoded));
         node->psk_count++;
         tok = strtok_r(NULL, ":", &saveptr);
     }
+    sodium_memzero(copy, sizeof(copy));
 
     if (node->psk_count == 0) {
         if (err) snprintf(err, err_len, "no valid PSK found in password");
@@ -376,8 +422,13 @@ int ss_config_save_file(const ss_config_t *cfg, const char *path, char *err, siz
         json_object_object_add(root, "rules", rarr);
     }
 
+    /* Tighten permissions (0600) so config.json with plaintext PSKs is never world-readable */
+    mode_t old_umask = umask(0077);
     int rc = json_object_to_file_ext(path, root, JSON_C_TO_STRING_PRETTY | JSON_C_TO_STRING_NOSLASHESCAPE);
-    if (rc != 0 && err) {
+    umask(old_umask);
+    if (rc == 0) {
+        (void)chmod(path, 0600);
+    } else if (err) {
         snprintf(err, err_len, "failed to write config '%s': %s", path, json_util_get_last_err());
     }
     json_object_put(root);
@@ -514,12 +565,30 @@ int ss_config_ensure_state_dir(const ss_config_t *cfg) {
     if (!cfg || cfg->state_dir[0] == '\0') {
         return -1;
     }
+    bool created = false;
     struct stat st;
     if (stat(cfg->state_dir, &st) == 0) {
-        return S_ISDIR(st.st_mode) ? 0 : -1;
+        if (!S_ISDIR(st.st_mode)) {
+            return -1;
+        }
+    } else if (mkdir(cfg->state_dir, 0700) == 0) {
+        created = true;
+    } else if (errno != EEXIST) {
+        return -1;
     }
-    if (mkdir(cfg->state_dir, 0700) == 0 || errno == EEXIST) {
-        return 0;
+
+    /* If running under sudo and we created state_dir as root, hand ownership to invoking user
+       so non-sudo `ss2022 status/stop/mode/node` can traverse state_dir and reach control.sock. */
+    if (created && geteuid() == 0) {
+        const char *suid = getenv("SUDO_UID");
+        const char *sgid = getenv("SUDO_GID");
+        if (suid && suid[0] != '\0') {
+            long uid = strtol(suid, NULL, 10);
+            long gid = (sgid && sgid[0] != '\0') ? strtol(sgid, NULL, 10) : -1;
+            if (uid > 0) {
+                (void)chown(cfg->state_dir, (uid_t)uid, (gid >= 0) ? (gid_t)gid : (gid_t)-1);
+            }
+        }
     }
-    return -1;
+    return 0;
 }
