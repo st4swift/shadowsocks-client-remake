@@ -25,9 +25,19 @@
 
 ## v1.2.0 更新与优化
 
-- **安全与文件操作加固**：日志模块升级为 `_Atomic` 日志级别 + 互斥锁线程安全输出，并以 `O_NOFOLLOW | O_CLOEXEC`（`0640`）打开日志；PID 文件改为 `O_NOFOLLOW | O_CLOEXEC`（`0600`）防符号链接写入；配置加载新增 `fstat()` 普通文件校验与宽松权限（`0077`）告警；`ss://` URI 解析栈缓冲退出前统一 `sodium_memzero` 清零；`Makefile` 启用 `-fstack-protector-strong`。
-- **事件循环与资源清理**：`kqueue` 事件循环引入 `EVFILT_USER` 即时唤醒与 `_Atomic bool` 状态位，消除空闲时每秒一次的固定空轮询；新增 `ss_crypto_thread_cleanup()`，进程退出时释放线程本地 OpenSSL `EVP_CIPHER_CTX`。
-- **构建与状态体验**：`make install` 支持 `DESTDIR`（保持默认安装到 `~/.local/bin/ss2022`），`ss2022 status` 首行同步显示当前版本号（`v1.2.0`）。
+与服务端 `ss2022-server v1.2.0` 版本对齐，本版本重点完成安全与文件操作加固、macOS 空闲零轮询节能优化及生命周期/构建体验打磨：
+
+- **安全与文件操作加固**：
+  - **线程安全日志与防符号链接（`src/common/log.c`）**：日志级别改为 `_Atomic int`，文件写入与开关由 `pthread_mutex_t` 互斥保护（适配后台异步 DNS 线程池）；日志文件通过 `open(..., O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0640)` + `fchmod()` 打开，避免 `sudo --tun` 下跟随符号链接或生成过宽权限日志。
+  - **PID 文件安全写入（`src/cli/control.c`）**：写入 `ss2022.pid` 时由裸 `fopen()` 改为 `open(..., O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600)` + `fdopen()`。
+  - **配置校验与 URI 敏感内存清零（`src/config/config.c`）**：`ss_config_load_file()` 以 `O_CLOEXEC` 打开配置并通过 `fstat()` 校验常规文件（`S_ISREG`），检测到组/其他用户可读权限（`0077`）时主动告警提醒 `chmod 600`，再由 `json_object_from_fd()` 解析；`ss_config_parse_uri()` 在所有返回路径统一使用 `sodium_memzero()` 清理 `body`、`userinfo` 及 Base64 解码栈缓冲。
+  - **栈溢出保护（`Makefile`）**：全局编译选项启用 `-fstack-protector-strong`。
+- **事件循环与资源清理**：
+  - **消除 `kqueue` 每秒空轮询（`src/event/loop.c`）**：运行状态位升级为 `_Atomic bool`，注册 `EVFILT_USER` 用户唤醒事件并在 `ss_loop_stop()` 触发 `NOTE_TRIGGER`，移除原先固定 1 秒的 `kevent()` 超时轮询，兼顾即时退出响应与 macOS 笔记本续航。
+  - **释放线程本地 OpenSSL 上下文（`src/crypto/crypto_2022.c`、`src/cli/main.c`）**：新增 `ss_crypto_thread_cleanup()`，在守护进程退出及 `connect test` 结束前统一释放 4 个线程局部 `EVP_CIPHER_CTX`。
+- **构建与状态体验**：
+  - **支持 `DESTDIR` 分阶段安装（`Makefile`）**：安装目标更新为 `$(DESTDIR)$(PREFIX)/bin/ss2022`，同时保持默认 `PREFIX ?= $(HOME)/.local` 不变。
+  - **状态输出显示版本号（`src/cli/control.c`）**：`ss2022 status` 首行同步展示当前运行版本（`RUNNING (v1.2.0, pid=..., uptime=...)`），便于日常核对。
 
 ## 编译、测试与安装
 
@@ -317,6 +327,30 @@ sudo ./bin/ss2022 start -c config.json --system-proxy --mode rule --tun
 - **查看后台日志**：`tail -f ~/.ss2022/ss2022.log`（在 `sudo` 下也会自动解析原用户 `SUDO_USER` 的 `~/.ss2022` 目录与 `control.sock`，如需自定义仍可通过 `--state-dir` 指定）。
 - **休眠唤醒后断网**：TUN 模式已内置合盖休眠检测与多阶段路由/DNS/连接自动修复，通常开盖后数秒内自动恢复；若网络环境刚切换，可通过 `./bin/ss2022 status` 或查看日志确认 `Repairing TUN network state` 是否完成。
 - **异常退出后系统代理未恢复**：执行 `./bin/ss2022 stop` 或 `./bin/ss2022 proxy off` 即可根据 `~/.ss2022/macos_proxy_backup.json` 自动还原系统代理与 DNS。
+
+## 目录结构
+
+```text
+shadowsocks-client-remake/
+├── Makefile                         # 自动探测 Homebrew OpenSSL 4/3、libsodium、json-c；支持 PREFIX 与 DESTDIR
+├── include/ss2022.h                 # 公共类型、版本号、缓冲区/Socket 辅助、日志与字节序工具
+├── third_party/blake3/              # 内置纯 C BLAKE3 实现
+├── src/
+│   ├── cli/                         # CLI 子命令入口（main.c）与 Unix Domain 控制套接字 IPC（control.c）
+│   ├── common/                      # 线程安全日志、带上限自动回缩缓冲区、IPv4/IPv6/SOCKS 地址编解码
+│   ├── config/                      # JSON 配置读写、权限校验与 SIP002/SIP022 ss:// URI 解析
+│   ├── crypto/                      # BLAKE3 KDF、OpenSSL AES-GCM/ECB、libsodium (X)ChaCha20-Poly1305、SIP023 EIH 与防重放窗口
+│   ├── event/                       # 原生 macOS kqueue 事件循环（EVFILT_USER 即时唤醒 + 防 UAF 批量分发）
+│   ├── inbound/                     # Mixed（HTTP/HTTPS/SOCKS5/PAC）监听与独立 SOCKS5（TCP + UDP ASSOCIATE）服务
+│   ├── macos/                       # macOS 系统代理（networksetup）、launchctl 环境变量注入与应用代理启动器
+│   ├── net/                         # 异步 DNS 线程池、60s 内存缓存、Happy-Eyeballs TCP/UDP 出站与 IP_BOUND_IF 网卡绑定
+│   ├── protocol/                    # Shadowsocks 2022（SIP022 + SIP023）TCP 流与 UDP 会话封包层
+│   ├── router/                      # 预编译分流引擎（DOMAIN/SUFFIX/KEYWORD/IP-CIDR/IP-CIDR6/FINAL）与 PAC 生成器
+│   └── tun/                         # macOS utun 透明代理、用户态 IPv4 TCP/UDP 协议栈、Fake-IP DNS 与休眠唤醒自愈
+├── configs/config.example.json      # 多节点 + 规则分流示例配置
+├── docs/gemini-macos-tun-proxy.md   # macOS 官方 Gemini.app 与 Antigravity.app 代理机制深度分析
+└── tests/                           # 加密/协议单元测试与 IPv4/IPv6 回环端到端集成测试套件
+```
 
 ## 延伸文档
 

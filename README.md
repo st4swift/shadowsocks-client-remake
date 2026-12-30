@@ -25,9 +25,19 @@ Pure C11 native macOS Shadowsocks 2022 (**SIP022** + **SIP023**) client compiled
 
 ## What's New in v1.2.0
 
-- **Security & File Hardening**: Thread-safe logging with `_Atomic` log levels and `O_NOFOLLOW | O_CLOEXEC` (`0640`) log opening; symlink-safe PID file creation (`O_NOFOLLOW | O_CLOEXEC`, `0600`); regular-file & permissive-mode (`0077`) warning on config load; `sodium_memzero` scrubbing of decoded `ss://` URI buffers; `-fstack-protector-strong` enabled in `Makefile`.
-- **Event Loop & Resource Cleanup**: Replaced the 1-second idle `kevent()` polling timeout with an `EVFILT_USER` instant wakeup + `_Atomic bool` loop state for zero idle wakeups on macOS; added `ss_crypto_thread_cleanup()` to release thread-local OpenSSL `EVP_CIPHER_CTX` instances cleanly on exit.
-- **Build & CLI Polish**: Added `DESTDIR` support to `make install` (keeping default `PREFIX ?= $(HOME)/.local`) and included the active version (`v1.2.0`) in `ss2022 status` output.
+Aligned with `ss2022-server v1.2.0`, this release focuses on security hardening, zero-idle-wakeup power efficiency on macOS, and cleaner lifecycle/build hygiene:
+
+- **Security & File Operation Hardening**:
+  - **Thread-Safe Logging (`src/common/log.c`)**: Upgraded the log level to `_Atomic int` and serialized file writes with `pthread_mutex_t` (safe across the main loop and async DNS worker pool). Log files are now opened via `open(..., O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0640)` + `fchmod()` to prevent symlink-following and overly broad permissions (especially under `sudo --tun`).
+  - **Symlink-Safe PID File (`src/cli/control.c`)**: Replaced plain `fopen()` with `open(..., O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600)` + `fdopen()` when writing `ss2022.pid`.
+  - **Config & URI Secret Hygiene (`src/config/config.c`)**: `ss_config_load_file()` now opens the config with `O_CLOEXEC`, verifies `S_ISREG` via `fstat()`, warns if group/other permission bits (`0077`) are set on a file containing plaintext PSKs, and parses directly via `json_object_from_fd()`. `ss_config_parse_uri()` scrubs all stack buffers (`body`, `userinfo`, and Base64 decode buffers) with `sodium_memzero()` on every return path.
+  - **Compiler Stack Protection (`Makefile`)**: Enabled `-fstack-protector-strong` across all compilation units.
+- **Event Loop & Resource Lifecycle**:
+  - **Zero Idle Wakeups on macOS (`src/event/loop.c`)**: Switched `running` to `_Atomic bool` and registered a `kqueue` `EVFILT_USER` wakeup event triggered by `ss_loop_stop()`, removing the fixed 1-second `kevent()` polling timeout to improve shutdown responsiveness and laptop battery efficiency.
+  - **Clean OpenSSL TLS Teardown (`src/crypto/crypto_2022.c`, `src/cli/main.c`)**: Added `ss_crypto_thread_cleanup()` to release the four thread-local `EVP_CIPHER_CTX` instances on daemon exit and after `connect test`.
+- **Build & CLI Polish**:
+  - **Staged Install Support (`Makefile`)**: Added `DESTDIR ?=` (`$(DESTDIR)$(PREFIX)/bin/ss2022`) while preserving the default `PREFIX ?= $(HOME)/.local`.
+  - **Version Visibility (`src/cli/control.c`)**: `ss2022 status` now displays the running daemon version (`RUNNING (v1.2.0, pid=..., uptime=...)`) alongside node, mode, and traffic stats.
 
 ## Build, Test & Install
 
@@ -317,6 +327,30 @@ Rules are evaluated top-to-bottom on first match. Supported types and actions (`
 - **Inspect daemon logs**: `tail -f ~/.ss2022/ss2022.log` (even under `sudo`, `ss2022` resolves `SUDO_USER`'s home directory automatically for `~/.ss2022` and `control.sock`; you can still override with `--state-dir`).
 - **After macOS sleep/wake**: TUN mode detects sleep/wake clock jumps and runs staged route, DNS, and stale-connection recovery automatically within seconds; check `./bin/ss2022 status` or `Repairing TUN network state` in the log if a network switch just occurred.
 - **Restoring leftover system proxy after an unexpected crash**: Run `./bin/ss2022 stop` or `./bin/ss2022 proxy off` to restore original macOS proxy and DNS settings from `~/.ss2022/macos_proxy_backup.json`.
+
+## Directory Structure
+
+```text
+shadowsocks-client-remake/
+├── Makefile                         # Auto-detects Homebrew OpenSSL 4/3, libsodium, json-c; PREFIX & DESTDIR support
+├── include/ss2022.h                 # Core types, version, buffer/socket helpers, logging & byte-order utilities
+├── third_party/blake3/              # Self-contained pure-C BLAKE3 implementation
+├── src/
+│   ├── cli/                         # CLI subcommands (main.c) & Unix domain control socket IPC (control.c)
+│   ├── common/                      # Thread-safe logger, bounded auto-shrinking buffer, IPv4/IPv6/SOCKS address codec
+│   ├── config/                      # JSON config loader/saver, permission checks & SIP002/SIP022 ss:// URI parser
+│   ├── crypto/                      # BLAKE3 KDF, OpenSSL AES-GCM/ECB, libsodium (X)ChaCha20-Poly1305, SIP023 EIH & replay window
+│   ├── event/                       # Native macOS kqueue event loop with EVFILT_USER wakeup & UAF-safe batch dispatch
+│   ├── inbound/                     # Mixed HTTP/HTTPS/SOCKS5/PAC listener & dedicated SOCKS5 TCP + UDP ASSOCIATE server
+│   ├── macos/                       # macOS System Proxy (networksetup), launchctl env injection & app launcher
+│   ├── net/                         # Async DNS worker pool, 60s DNS cache, Happy-Eyeballs TCP/UDP outbound & IP_BOUND_IF
+│   ├── protocol/                    # Shadowsocks 2022 (SIP022 + SIP023) TCP stream & UDP session framing
+│   ├── router/                      # Precompiled rule engine (DOMAIN/SUFFIX/KEYWORD/IP-CIDR/IP-CIDR6/FINAL) & PAC generator
+│   └── tun/                         # macOS utun transparent proxy, userspace IPv4 TCP/UDP stack, Fake-IP DNS & wake recovery
+├── configs/config.example.json      # Example multi-node + split-tunnel configuration
+├── docs/gemini-macos-tun-proxy.md   # Deep dive on Gemini.app vs. Antigravity.app proxy behavior on macOS
+└── tests/                           # Cryptographic/protocol unit tests & end-to-end loopback integration suite
+```
 
 ## Additional Documentation
 
