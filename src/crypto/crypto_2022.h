@@ -32,6 +32,7 @@ typedef struct {
 } ss_replay_window_t;
 
 int  ss_crypto_global_init(void);
+void ss_crypto_thread_cleanup(void);
 void ss_crypto_random_bytes(void *buf, size_t len);
 uint16_t ss_crypto_random_range(uint16_t min_val, uint16_t max_val);
 

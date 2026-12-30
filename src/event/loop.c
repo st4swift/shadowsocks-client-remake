@@ -2,6 +2,7 @@
 
 #include <errno.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/event.h>
@@ -10,6 +11,7 @@
 
 #define SS_MAX_EVENTS 256
 #define SS_MAX_SIGNALS 8
+#define SS_LOOP_WAKE_IDENT 1
 
 typedef struct {
     int signo;
@@ -24,7 +26,7 @@ typedef struct {
 
 struct ss_loop {
     int kq;
-    bool running;
+    _Atomic bool running;
     uintptr_t next_timer_id;
     ss_sig_entry_t sigs[SS_MAX_SIGNALS];
     size_t sig_count;
@@ -49,6 +51,12 @@ ss_loop_t *ss_loop_create(void) {
         return NULL;
     }
     ss_set_cloexec(loop->kq);
+    /* Register a user-triggered wakeup event so ss_loop_stop() interrupts kevent() immediately
+       without needing a fixed 1-second idle polling timeout. */
+    struct kevent wake_ev;
+    EV_SET(&wake_ev, SS_LOOP_WAKE_IDENT, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, NULL);
+    (void)kevent(loop->kq, &wake_ev, 1, NULL, 0, NULL);
+    atomic_store_explicit(&loop->running, false, memory_order_relaxed);
     loop->next_timer_id = 1;
     return loop;
 }
@@ -65,7 +73,12 @@ void ss_loop_destroy(ss_loop_t *loop) {
 
 void ss_loop_stop(ss_loop_t *loop) {
     if (loop) {
-        loop->running = false;
+        atomic_store_explicit(&loop->running, false, memory_order_release);
+        if (loop->kq >= 0) {
+            struct kevent wake_ev;
+            EV_SET(&wake_ev, SS_LOOP_WAKE_IDENT, EVFILT_USER, 0, NOTE_TRIGGER, 0, NULL);
+            (void)kevent(loop->kq, &wake_ev, 1, NULL, 0, NULL);
+        }
     }
 }
 
@@ -206,12 +219,11 @@ int ss_loop_run(ss_loop_t *loop) {
     if (!loop) {
         return -1;
     }
-    loop->running = true;
+    atomic_store_explicit(&loop->running, true, memory_order_release);
     struct kevent events[SS_MAX_EVENTS];
 
-    while (loop->running) {
-        struct timespec timeout = { .tv_sec = 1, .tv_nsec = 0 };
-        int nev = kevent(loop->kq, NULL, 0, events, SS_MAX_EVENTS, &timeout);
+    while (atomic_load_explicit(&loop->running, memory_order_acquire)) {
+        int nev = kevent(loop->kq, NULL, 0, events, SS_MAX_EVENTS, NULL);
         if (nev < 0) {
             if (errno == EINTR) {
                 continue;
@@ -263,7 +275,7 @@ int ss_loop_run(ss_loop_t *loop) {
         /* Phase 2: Dispatch signals, then timers, then coalesced IO events.
            Any ss_io_stop / ss_timer_stop called by an earlier callback scrubs the
            corresponding entry in cur_ios / cur_timers to NULL, preventing UAF. */
-        for (size_t i = 0; i < pending_sig_count && loop->running; i++) {
+        for (size_t i = 0; i < pending_sig_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
             int signo = pending_sigs[i];
             for (size_t s = 0; s < loop->sig_count; s++) {
                 if (loop->sigs[s].signo == signo && loop->sigs[s].cb) {
@@ -272,7 +284,7 @@ int ss_loop_run(ss_loop_t *loop) {
             }
         }
 
-        for (size_t i = 0; i < loop->cur_timer_count && loop->running; i++) {
+        for (size_t i = 0; i < loop->cur_timer_count && atomic_load_explicit(&loop->running, memory_order_acquire); i++) {
             ss_timer_t *t = loop->cur_timers[i];
             loop->cur_timers[i] = NULL;
             if (t && t->active && t->cb) {
@@ -283,7 +295,7 @@ int ss_loop_run(ss_loop_t *loop) {
             }
         }
 
-        for (size_t j = 0; j < loop->cur_io_count && loop->running; j++) {
+        for (size_t j = 0; j < loop->cur_io_count && atomic_load_explicit(&loop->running, memory_order_acquire); j++) {
             ss_io_t *w = loop->cur_ios[j].w;
             uint32_t ev_mask = loop->cur_ios[j].events;
             loop->cur_ios[j].w = NULL;

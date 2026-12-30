@@ -38,7 +38,7 @@ static void handle_control_command(ss_daemon_t *d, const char *cmd_line, ss_buf_
         uint64_t up_sec = ss_epoch_sec() - d->started_epoch_sec;
         char out[1536];
         snprintf(out, sizeof(out),
-                 "Status:         RUNNING (pid=%d, uptime=%llus)\n"
+                 "Status:         RUNNING (v%s, pid=%d, uptime=%llus)\n"
                  "Active Node:    [%zu] %s (%s:%u)\n"
                  "Cipher:         %s (SIP023 keys=%zu)\n"
                  "Local Ports:    Mixed=%s:%u (SOCKS5/HTTP/HTTPS/PAC), SOCKS5=%s:%u\n"
@@ -46,6 +46,7 @@ static void handle_control_command(ss_daemon_t *d, const char *cmd_line, ss_buf_
                  "System Proxy:   %s\n"
                  "TUN Interface:  %s\n"
                  "Traffic:        active_tunnels=%llu, total_conns=%llu, tx=%llu B, rx=%llu B\n",
+                 SS2022_VERSION,
                  (int)getpid(),
                  (unsigned long long)up_sec,
                  d->app.cfg->active_node,
@@ -431,13 +432,16 @@ int ss_daemon_control_start(ss_daemon_t *d, char *err, size_t err_len) {
     d->ctrl_fd = fd;
     ss_io_start(d->app.loop, &d->ctrl_io, fd, SS_EV_READ, ctrl_accept_cb, d);
 
-    old_umask = umask(0077);
-    FILE *pf = fopen(d->pid_file_path, "w");
-    umask(old_umask);
-    if (pf) {
-        fprintf(pf, "%d\n", (int)getpid());
-        fclose(pf);
-        (void)chmod(d->pid_file_path, 0600);
+    int pfd = open(d->pid_file_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (pfd >= 0) {
+        (void)fchmod(pfd, 0600);
+        FILE *pf = fdopen(pfd, "w");
+        if (pf) {
+            fprintf(pf, "%d\n", (int)getpid());
+            fclose(pf);
+        } else {
+            close(pfd);
+        }
     }
     return 0;
 }

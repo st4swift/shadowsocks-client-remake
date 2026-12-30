@@ -215,6 +215,7 @@ static int run_daemon_instance(ss_config_t *cfg, bool daemonize, bool verbose) {
     ss_daemon_control_stop(&d);
     ss_fakedns_destroy(d.fakedns);
     ss_loop_destroy(d.app.loop);
+    ss_crypto_thread_cleanup();
     sodium_memzero(cfg->nodes, sizeof(cfg->nodes));
     LOG_INFO("ss2022 stopped cleanly.");
     ss_log_close();
@@ -759,6 +760,7 @@ static int cmd_connect_test(const ss_config_t *cfg, const char *target_arg, bool
         if (cfg->node_count > 1) {
             printf("Summary: %zu/%zu servers passed\n", cfg->node_count - (size_t)fails, cfg->node_count);
         }
+        ss_crypto_thread_cleanup();
         return (fails == 0) ? 0 : 1;
     }
 
@@ -784,7 +786,9 @@ static int cmd_connect_test(const ss_config_t *cfg, const char *target_arg, bool
         }
     }
     if (idx >= cfg->node_count) idx = 0;
-    return (connect_test_one_node(cfg, &cfg->nodes[idx], idx, phys_ifindex) == 0) ? 0 : 1;
+    int rc = (connect_test_one_node(cfg, &cfg->nodes[idx], idx, phys_ifindex) == 0) ? 0 : 1;
+    ss_crypto_thread_cleanup();
+    return rc;
 }
 
 static void fputs_xml_escaped(FILE *fp, const char *s) {

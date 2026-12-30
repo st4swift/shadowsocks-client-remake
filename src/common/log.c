@@ -1,35 +1,51 @@
 #include "ss2022.h"
 
+#include <fcntl.h>
+#include <pthread.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <unistd.h>
 
-static ss_log_level_t g_log_level = SS_LOG_INFO;
+static _Atomic int g_log_level = SS_LOG_INFO;
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
 static FILE *g_log_fp = NULL;
 
 void ss_log_init(ss_log_level_t level, const char *log_file_path) {
-    g_log_level = level;
+    atomic_store_explicit(&g_log_level, (int)level, memory_order_relaxed);
+    pthread_mutex_lock(&g_log_mu);
     if (g_log_fp && g_log_fp != stderr) {
         fclose(g_log_fp);
         g_log_fp = NULL;
     }
     if (log_file_path && log_file_path[0] != '\0') {
-        g_log_fp = fopen(log_file_path, "a");
+        int fd = open(log_file_path, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC, 0640);
+        if (fd >= 0) {
+            (void)fchmod(fd, 0640);
+            g_log_fp = fdopen(fd, "a");
+            if (!g_log_fp) {
+                close(fd);
+            }
+        }
     }
+    pthread_mutex_unlock(&g_log_mu);
 }
 
 void ss_log_close(void) {
+    pthread_mutex_lock(&g_log_mu);
     if (g_log_fp && g_log_fp != stderr) {
         fclose(g_log_fp);
     }
     g_log_fp = NULL;
+    pthread_mutex_unlock(&g_log_mu);
 }
 
 void ss_log_set_level(ss_log_level_t level) {
-    g_log_level = level;
+    atomic_store_explicit(&g_log_level, (int)level, memory_order_relaxed);
 }
 
 static const char *level_str(ss_log_level_t level) {
@@ -43,7 +59,7 @@ static const char *level_str(ss_log_level_t level) {
 }
 
 void ss_log_write(ss_log_level_t level, const char *file, int line, const char *fmt, ...) {
-    if (level < g_log_level) {
+    if ((int)level < atomic_load_explicit(&g_log_level, memory_order_relaxed)) {
         return;
     }
 
@@ -64,8 +80,10 @@ void ss_log_write(ss_log_level_t level, const char *file, int line, const char *
     vsnprintf(msg, sizeof(msg), fmt, ap);
     va_end(ap);
 
+    pthread_mutex_lock(&g_log_mu);
     FILE *out = g_log_fp ? g_log_fp : stderr;
     fprintf(out, "%s.%03d [%s] %s:%d: %s\n",
             ts, (int)(tv.tv_usec / 1000), level_str(level), base, line, msg);
     fflush(out);
+    pthread_mutex_unlock(&g_log_mu);
 }

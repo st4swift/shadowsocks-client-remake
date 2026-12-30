@@ -15,8 +15,9 @@ OPENSSL_PREFIX   ?= $(shell \
 LIBSODIUM_PREFIX ?= $(shell brew --prefix libsodium 2>/dev/null || echo $(BREW_PREFIX)/opt/libsodium)
 JSONC_PREFIX     ?= $(shell brew --prefix json-c 2>/dev/null || echo $(BREW_PREFIX)/opt/json-c)
 PREFIX           ?= $(HOME)/.local
+DESTDIR          ?=
 
-CFLAGS  := -std=c11 -O2 -Wall -Wextra -Werror=implicit-function-declaration -MMD -MP \
+CFLAGS  := -std=c11 -O2 -fstack-protector-strong -Wall -Wextra -Werror=implicit-function-declaration -MMD -MP \
            -Iinclude -Isrc -Ithird_party/blake3 \
            -I$(OPENSSL_PREFIX)/include \
            -I$(LIBSODIUM_PREFIX)/include \
@@ -87,7 +88,7 @@ clean:
 	rm -rf $(OBJ_DIR) $(BIN_DIR)
 
 install: $(BIN_DIR)/ss2022
-	install -d $(PREFIX)/bin
-	install -m 0755 $(BIN_DIR)/ss2022 $(PREFIX)/bin/ss2022
+	install -d $(DESTDIR)$(PREFIX)/bin
+	install -m 0755 $(BIN_DIR)/ss2022 $(DESTDIR)$(PREFIX)/bin/ss2022
 
 -include $(DEPS)

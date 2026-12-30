@@ -67,6 +67,11 @@ void ss2022_derive_identity_subkey(const uint8_t *ipsk,
 }
 
 /* Reusable thread-local EVP contexts avoid per-packet heap allocation on the UDP hot path */
+static _Thread_local EVP_CIPHER_CTX *g_tls_ecb_enc = NULL;
+static _Thread_local EVP_CIPHER_CTX *g_tls_ecb_dec = NULL;
+static _Thread_local EVP_CIPHER_CTX *g_tls_gcm_enc = NULL;
+static _Thread_local EVP_CIPHER_CTX *g_tls_gcm_dec = NULL;
+
 static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
     if (!*slot) {
         *slot = EVP_CIPHER_CTX_new();
@@ -76,14 +81,20 @@ static EVP_CIPHER_CTX *get_tls_evp_ctx(EVP_CIPHER_CTX **slot) {
     return *slot;
 }
 
+void ss_crypto_thread_cleanup(void) {
+    if (g_tls_ecb_enc) { EVP_CIPHER_CTX_free(g_tls_ecb_enc); g_tls_ecb_enc = NULL; }
+    if (g_tls_ecb_dec) { EVP_CIPHER_CTX_free(g_tls_ecb_dec); g_tls_ecb_dec = NULL; }
+    if (g_tls_gcm_enc) { EVP_CIPHER_CTX_free(g_tls_gcm_enc); g_tls_gcm_enc = NULL; }
+    if (g_tls_gcm_dec) { EVP_CIPHER_CTX_free(g_tls_gcm_dec); g_tls_gcm_dec = NULL; }
+}
+
 int ss2022_aes_ecb_encrypt_block(const uint8_t *key, size_t key_len, const uint8_t in[16], uint8_t out[16]) {
     const EVP_CIPHER *cipher = (key_len == 16) ? EVP_aes_128_ecb() :
                                (key_len == 32) ? EVP_aes_256_ecb() : NULL;
     if (!cipher) {
         return -1;
     }
-    static _Thread_local EVP_CIPHER_CTX *tls_ecb_enc = NULL;
-    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_enc);
+    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&g_tls_ecb_enc);
     if (!ctx) {
         return -1;
     }
@@ -101,8 +112,7 @@ int ss2022_aes_ecb_decrypt_block(const uint8_t *key, size_t key_len, const uint8
     if (!cipher) {
         return -1;
     }
-    static _Thread_local EVP_CIPHER_CTX *tls_ecb_dec = NULL;
-    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&tls_ecb_dec);
+    EVP_CIPHER_CTX *ctx = get_tls_evp_ctx(&g_tls_ecb_dec);
     if (!ctx) {
         return -1;
     }
@@ -426,8 +436,7 @@ int ss_aead_oneshot_encrypt(ss_cipher_type_t cipher,
     if (!evp_cipher) {
         return -1;
     }
-    static _Thread_local EVP_CIPHER_CTX *tls_gcm_enc = NULL;
-    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_enc);
+    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&g_tls_gcm_enc);
     if (!evp) {
         return -1;
     }
@@ -483,8 +492,7 @@ int ss_aead_oneshot_decrypt(ss_cipher_type_t cipher,
     uint8_t tag_copy[SS2022_AEAD_TAG_LEN];
     memcpy(tag_copy, cipher_and_tag + plain_len, SS2022_AEAD_TAG_LEN);
 
-    static _Thread_local EVP_CIPHER_CTX *tls_gcm_dec = NULL;
-    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&tls_gcm_dec);
+    EVP_CIPHER_CTX *evp = get_tls_evp_ctx(&g_tls_gcm_dec);
     if (!evp) {
         return -1;
     }

@@ -23,6 +23,12 @@
 - **安全、稳定性与性能加固**
   - 单缓冲区 16 MiB 上限与峰值回缩、AEAD Nonce / UDP `packet_id` 耗尽熔断、`sodium_memzero` 密钥清零、配置/备份/控制 socket 严格 `0600` 权限、代理下行零拷贝直读及路由规则预编译。
 
+## v1.2.0 更新与优化
+
+- **安全与文件操作加固**：日志模块升级为 `_Atomic` 日志级别 + 互斥锁线程安全输出，并以 `O_NOFOLLOW | O_CLOEXEC`（`0640`）打开日志；PID 文件改为 `O_NOFOLLOW | O_CLOEXEC`（`0600`）防符号链接写入；配置加载新增 `fstat()` 普通文件校验与宽松权限（`0077`）告警；`ss://` URI 解析栈缓冲退出前统一 `sodium_memzero` 清零；`Makefile` 启用 `-fstack-protector-strong`。
+- **事件循环与资源清理**：`kqueue` 事件循环引入 `EVFILT_USER` 即时唤醒与 `_Atomic bool` 状态位，消除空闲时每秒一次的固定空轮询；新增 `ss_crypto_thread_cleanup()`，进程退出时释放线程本地 OpenSSL `EVP_CIPHER_CTX`。
+- **构建与状态体验**：`make install` 支持 `DESTDIR`（保持默认安装到 `~/.local/bin/ss2022`），`ss2022 status` 首行同步显示当前版本号（`v1.2.0`）。
+
 ## 编译、测试与安装
 
 ```bash

@@ -23,6 +23,12 @@ Pure C11 native macOS Shadowsocks 2022 (**SIP022** + **SIP023**) client compiled
 - **Security, Stability & Performance Hardening**
   - Bounded 16 MiB per-buffer cap with automatic post-burst shrink, AEAD nonce & UDP `packet_id` exhaustion fail-closed guards, `sodium_memzero` secret wiping, `0600` permissions on config/backups/control socket, zero-copy proxy `recv`, and precompiled router rules.
 
+## What's New in v1.2.0
+
+- **Security & File Hardening**: Thread-safe logging with `_Atomic` log levels and `O_NOFOLLOW | O_CLOEXEC` (`0640`) log opening; symlink-safe PID file creation (`O_NOFOLLOW | O_CLOEXEC`, `0600`); regular-file & permissive-mode (`0077`) warning on config load; `sodium_memzero` scrubbing of decoded `ss://` URI buffers; `-fstack-protector-strong` enabled in `Makefile`.
+- **Event Loop & Resource Cleanup**: Replaced the 1-second idle `kevent()` polling timeout with an `EVFILT_USER` instant wakeup + `_Atomic bool` loop state for zero idle wakeups on macOS; added `ss_crypto_thread_cleanup()` to release thread-local OpenSSL `EVP_CIPHER_CTX` instances cleanly on exit.
+- **Build & CLI Polish**: Added `DESTDIR` support to `make install` (keeping default `PREFIX ?= $(HOME)/.local`) and included the active version (`v1.2.0`) in `ss2022 status` output.
+
 ## Build, Test & Install
 
 ```bash

@@ -1,6 +1,7 @@
 #include "config/config.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <json-c/json.h>
 #include <pwd.h>
 #include <sodium.h>
@@ -248,10 +249,29 @@ int ss_config_load_file(ss_config_t *cfg, const char *path, char *err, size_t er
     if (!cfg || !path) {
         return -1;
     }
-    struct json_object *root = json_object_from_file(path);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err) snprintf(err, err_len, "failed to open JSON config '%s': %s", path, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        int saved = errno;
+        close(fd);
+        if (err) snprintf(err, err_len, "config path '%s' is not a regular file (%s)",
+                          path, saved ? strerror(saved) : "invalid file type");
+        return -1;
+    }
+    if ((st.st_mode & 0077) != 0) {
+        LOG_WARN("Config file '%s' has permissive mode %04o (recommend chmod 600 to protect plaintext PSK)",
+                 path, (unsigned)(st.st_mode & 0777));
+    }
+    struct json_object *root = json_object_from_fd(fd);
+    int saved_err = errno;
+    close(fd);
     if (!root) {
         if (err) snprintf(err, err_len, "failed to read or parse JSON config '%s': %s",
-                          path, json_util_get_last_err() ? json_util_get_last_err() : strerror(errno));
+                          path, json_util_get_last_err() ? json_util_get_last_err() : strerror(saved_err));
         return -1;
     }
 
@@ -442,6 +462,12 @@ int ss_config_parse_uri(const char *uri, ss_node_t *out_node, char *err, size_t 
     }
     memset(out_node, 0, sizeof(*out_node));
     char body[1024];
+    char userinfo[600] = {0};
+    char hostport[400] = {0};
+    uint8_t dec[800] = {0};
+    uint8_t dec_ui[600] = {0};
+    int rc = -1;
+
     snprintf(body, sizeof(body), "%s", uri + 5);
 
     /* Extract optional #fragment (node name) */
@@ -458,29 +484,25 @@ int ss_config_parse_uri(const char *uri, ss_node_t *out_node, char *err, size_t 
     }
 
     char *at = strrchr(body, '@');
-    char userinfo[600];
-    char hostport[400];
-
     if (at) {
         *at = '\0';
         if (ss_percent_decode(body, userinfo, sizeof(userinfo)) < 0) {
             if (err) snprintf(err, err_len, "invalid percent-encoding in ss:// userinfo");
-            return -1;
+            goto cleanup;
         }
         snprintf(hostport, sizeof(hostport), "%s", at + 1);
     } else {
         /* Legacy full-base64 ss://BASE64(method:password@host:port) */
-        uint8_t dec[800];
         int dlen = ss_base64_decode(body, strlen(body), dec, sizeof(dec) - 1);
         if (dlen <= 0) {
             if (err) snprintf(err, err_len, "failed to decode ss:// URI");
-            return -1;
+            goto cleanup;
         }
         dec[dlen] = '\0';
         char *at2 = strrchr((char *)dec, '@');
         if (!at2) {
             if (err) snprintf(err, err_len, "missing '@' in decoded ss:// URI");
-            return -1;
+            goto cleanup;
         }
         *at2 = '\0';
         snprintf(userinfo, sizeof(userinfo), "%s", (char *)dec);
@@ -496,18 +518,17 @@ int ss_config_parse_uri(const char *uri, ss_node_t *out_node, char *err, size_t 
     /* userinfo may either be "method:password" (SIP022 plain/percent-decoded) or BASE64("method:password") (SIP002) */
     char *colon = strchr(userinfo, ':');
     if (!colon) {
-        uint8_t dec_ui[600];
         int dlen = ss_base64_decode(userinfo, strlen(userinfo), dec_ui, sizeof(dec_ui) - 1);
         if (dlen <= 0) {
             if (err) snprintf(err, err_len, "invalid userinfo in ss:// URI");
-            return -1;
+            goto cleanup;
         }
         dec_ui[dlen] = '\0';
         snprintf(userinfo, sizeof(userinfo), "%s", (char *)dec_ui);
         colon = strchr(userinfo, ':');
         if (!colon) {
             if (err) snprintf(err, err_len, "missing method:password separator in ss:// userinfo");
-            return -1;
+            goto cleanup;
         }
     }
 
@@ -518,7 +539,7 @@ int ss_config_parse_uri(const char *uri, ss_node_t *out_node, char *err, size_t 
     ss_addr_t parsed_addr;
     if (ss_addr_parse_hostport(&parsed_addr, hostport, 0) != 0 || parsed_addr.port == 0) {
         if (err) snprintf(err, err_len, "invalid host:port '%s' in ss:// URI", hostport);
-        return -1;
+        goto cleanup;
     }
 
     if (parsed_addr.atyp == SS_ATYP_IPV4) {
@@ -530,7 +551,14 @@ int ss_config_parse_uri(const char *uri, ss_node_t *out_node, char *err, size_t 
     }
     out_node->server_port = parsed_addr.port;
 
-    return ss_node_validate_and_parse_keys(out_node, err, err_len);
+    rc = ss_node_validate_and_parse_keys(out_node, err, err_len);
+
+cleanup:
+    sodium_memzero(body, sizeof(body));
+    sodium_memzero(userinfo, sizeof(userinfo));
+    sodium_memzero(dec, sizeof(dec));
+    sodium_memzero(dec_ui, sizeof(dec_ui));
+    return rc;
 }
 
 int ss_config_add_or_replace_node(ss_config_t *cfg, const ss_node_t *node) {
